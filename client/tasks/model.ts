@@ -60,6 +60,7 @@ export interface TaskLabel {
 
 export interface TaskLocation {
   projectId: string | null;
+  rawProjectId?: string | null;
   projectKey: string | null;
   projectName: string | null;
   /** A `data:` URI of the project's icon, or null for the letter avatar. */
@@ -67,6 +68,9 @@ export interface TaskLocation {
   /** The icon's theme colour (`#rrggbb`) when the server could read it; absent or null otherwise. */
   projectIconColor?: string | null;
   workspaceId: string | null;
+  rawWorkspaceId?: string | null;
+  hostId?: string;
+  hostLabel?: string;
   /** Null when equal to the project name or the task title (spec: 去重). */
   workspaceName: string | null;
   /** Raw display title (`title`, `name`, or placement name), before deduplication. */
@@ -212,6 +216,12 @@ export interface TaskChild {
 export interface TaskCard {
   availability?: TaskAvailability;
   id: string;
+  /** Raw daemon agent ID when `id` is host-scoped in multi-host mode. */
+  agentId?: string;
+  /** Owning host's `serverId` when populated in multi-host mode. */
+  hostId?: string;
+  /** Owning host's display label when populated in multi-host mode. */
+  hostLabel?: string;
   /** A new agent created by a Paseo schedule. */
   scheduled?: boolean;
   /** The agent's title, else a fallback such as the first prompt line or "Untitled". */

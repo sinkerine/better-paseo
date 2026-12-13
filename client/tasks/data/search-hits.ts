@@ -1,4 +1,5 @@
 import type { TaskCard, TaskLabel } from "../model";
+import { rawAgentId } from "../host-id";
 
 export type SearchField = "title" | "prompt" | "conversation" | "pr" | "label" | "branch" | "folder" | "project" | "workspace" | "path" | "model" | "id";
 export interface SearchRange {
@@ -189,7 +190,7 @@ export function taskSearchHits(card: TaskCard, query: string, visibility: Search
     visibility.modelPill ? [visibility.model && card.modelLabel ? card.modelLabel : card.providerLabel] : [],
     true,
   );
-  add("id", [card.id], [], true);
+  add("id", [rawAgentId(card)], [], true);
   return hits;
 }
 
@@ -212,7 +213,7 @@ export function detailSearchHits(card: TaskCard, query: string): SearchHit[] {
       "model",
       [card.provider, card.providerLabel, card.model, card.modelLabel].filter((value) => value?.toLowerCase() !== model.toLowerCase()),
     ],
-    ["id", [card.id]],
+    ["id", [rawAgentId(card)]],
   ];
   return values.flatMap(([field, texts]) => {
     const text = [...new Set(texts.filter((value): value is string => Boolean(value) && searchRanges(value!, query).length > 0))].join(

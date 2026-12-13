@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Platform, Pressable, View } from "react-native";
+import type { PaseoApi } from "@getpaseo/client";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { usePaseo, useRpc } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
 import { tasksRenameRpc } from "../../../shared/tasks-rpc";
+import { useHostRpc } from "../host-rpc";
 import { TaskText as Text, TasksTypography, HOST_FONT as F, HOST_LINE, taskControlHeight, useTasksFontScale } from "../typography";
 import type { cardStrings } from "./strings";
 import { useTitleUpdateControl, useTitleUpdateState } from "../actions/title-update";
@@ -11,6 +13,9 @@ import { useRevealedTitle } from "./title-reveal";
 
 export function TaskRenameDialog(props: {
   agentId: string;
+  hostId?: string;
+  primaryHostId?: string;
+  paseo?: PaseoApi | null;
   title: string;
   strings: ReturnType<typeof cardStrings>;
   theme: PluginTheme;
@@ -20,8 +25,14 @@ export function TaskRenameDialog(props: {
   autoTitleBlockedReason?: string;
   onClose(): void;
 }) {
-  const rename = useRpc(tasksRenameRpc);
-  const preview = useTitleUpdateControl(usePaseo(), "preview");
+  const fallbackPaseo = usePaseo();
+  const fallbackRename = useRpc(tasksRenameRpc);
+  const hostRpc = useHostRpc(props.hostId);
+  const isRemote = Boolean(props.hostId && props.primaryHostId && props.hostId !== props.primaryHostId);
+  const rename = isRemote
+    ? (hostRpc ? (input: { agentId: string; title: string }) => hostRpc.call(tasksRenameRpc, input) : null)
+    : (hostRpc ? (input: { agentId: string; title: string }) => hostRpc.call(tasksRenameRpc, input) : fallbackRename);
+  const preview = useTitleUpdateControl(props.paseo ?? fallbackPaseo, "preview", props.hostId, props.primaryHostId);
   const generated = useTitleUpdateState(preview, props.agentId);
   const [title, setTitle] = useState(props.title);
   const [contentHeight, setContentHeight] = useState(0);
@@ -42,10 +53,10 @@ export function TaskRenameDialog(props: {
   const InputContainer = mobile ? ScrollView : View;
   const colors = props.theme.colors;
   const inputLineHeight = Math.round(HOST_LINE.base * scale);
-  const disabled = !!props.blockedReason || pending || generating || !title.trim() || title.trim() === props.title;
-  const autoDisabled = !!props.blockedReason || !!props.autoTitleBlockedReason || pending || generating || props.autoTitlePending === true;
+  const disabled = !rename || !!props.blockedReason || pending || generating || !title.trim() || title.trim() === props.title;
+  const autoDisabled = !preview || !!props.blockedReason || !!props.autoTitleBlockedReason || pending || generating || props.autoTitlePending === true;
   const save = async () => {
-    if (saving.current || disabled) return;
+    if (saving.current || disabled || !rename) return;
     saving.current = true;
     setPending(true);
     setError(null);
@@ -67,7 +78,7 @@ export function TaskRenameDialog(props: {
     <Pressable testID="task-rename-auto-title" accessibilityRole="button" accessibilityLabel={props.strings.generateTitle}
       accessibilityState={{ disabled: autoDisabled, busy: generating || props.autoTitlePending === true }} disabled={autoDisabled}
       onPress={() => {
-        if (saving.current || autoDisabled) return;
+        if (saving.current || autoDisabled || !preview) return;
         setError(null);
         preview.start(props.agentId);
       }}

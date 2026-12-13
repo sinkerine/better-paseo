@@ -1,4 +1,5 @@
 import type { TasksLanguage } from "../i18n";
+import { rawAgentId } from "../host-id";
 import { LANE_ORDER, turnRunning, type LaneId, type LaneModel, type TaskCard } from "../model";
 
 /**
@@ -122,20 +123,36 @@ function sortValue(card: TaskCard, key: SortKey, now: number): string | number |
   }
 }
 
-/** One lane's cards in the sort's order; the input order breaks ties. */
+function lexicalCompare(left: string, right: string): number {
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
+}
+
+function compareSortTie(a: { card: TaskCard; index: number }, b: { card: TaskCard; index: number }): number {
+  if (a.card.hostId !== undefined || b.card.hostId !== undefined) {
+    const byHost = lexicalCompare(a.card.hostId ?? "", b.card.hostId ?? "");
+    if (byHost !== 0) return byHost;
+    const byAgent = lexicalCompare(rawAgentId(a.card), rawAgentId(b.card));
+    if (byAgent !== 0) return byAgent;
+  }
+  return a.index - b.index;
+}
+
+/** One lane's cards in the sort's order; multi-host ties break by (hostId, rawAgentId), else input order. */
 export function sortCards(cards: readonly TaskCard[], sort: BoardSort, now: number, compareNames: Compare): TaskCard[] {
   const sign = sort.direction === "asc" ? 1 : -1;
   const ranked = cards.map((card, index) => ({ card, index, value: sortValue(card, sort.key, now) }));
   ranked.sort((a, b) => {
     if (a.value === null || b.value === null) {
-      if (a.value === null && b.value === null) return a.index - b.index;
+      if (a.value === null && b.value === null) return compareSortTie(a, b);
       return a.value === null ? 1 : -1;
     }
     const order =
       typeof a.value === "string" && typeof b.value === "string"
         ? compareNames(a.value, b.value)
         : (a.value as number) - (b.value as number);
-    return order !== 0 ? sign * order : a.index - b.index;
+    return order !== 0 ? sign * order : compareSortTie(a, b);
   });
   return ranked.map((entry) => entry.card);
 }

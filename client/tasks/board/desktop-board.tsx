@@ -10,7 +10,7 @@ import { useReducedMotion } from "../../ui/use-reduced-motion";
 import { holdHostGestures } from "../../ui/hold-host-gestures";
 import { useHover } from "../../ui/use-hover";
 import { HAIRLINE, MOTION, PANEL_RADIUS, boardPalette } from "./board-style";
-import { BoardEmptyState } from "./empty-state";
+import { BoardEmptyState, offlineHostLabels } from "./empty-state";
 import { LANE_EMPTY_ICON } from "./strings";
 import { LANE_SCROLLBAR_WIDTH, laneScrollProps, useLaneScrollbar } from "./lane-scrollbar";
 import { followPointer, resizeHandleProps, resizeIndicatorProps, resizeTrackProps, setResizing, useResizeLine } from "./resize-line";
@@ -657,7 +657,7 @@ export function DesktopBoard(props: {
   );
   const unfilteredEmpty = tasks.ready && LANE_ORDER.every((id) => tasks.lanes[id].cards.length === 0);
   const sidebarToggle = useMemo(() => ({ open, onToggle: toggleSidebar, floating, sheet: mode === "sheet" }), [open, toggleSidebar, floating, mode]);
-  const filterCount = sheetMode ? activeFilterCount(live.params, live.defaults) : 0;
+  const filterCount = sheetMode ? activeFilterCount(live.params, live.defaults) + ((live.hosts?.length ?? 0) > 1 && live.hostScope !== "all" ? 1 : 0) : 0;
   const sheetFilters = useMemo(() => (sheetMode ? { count: filterCount, onPress: () => setFiltersOpen(true) } : undefined), [sheetMode, filterCount]);
   const openFilterPanel = useCallback(() => {
     setMenu(null);
@@ -1538,11 +1538,12 @@ interface DesktopLaneProps {
  * of which a lane reads only `ready` and `loadMoreDone`. Any other field is
  * compared, so one added later makes the lane draw again rather than go stale.
  */
-const LANE_BLIND: ReadonlySet<string> = new Set(["lanes", "hidden", "total", "tasks", "searchStatus"]);
+const LANE_BLIND: ReadonlySet<string> = new Set(["lanes", "hidden", "total", "tasks", "searchStatus", "hostStates"]);
 
 function sameLaneBoard(last: BoardController, next: BoardController): boolean {
   if (last === next) return true;
   if (last.tasks.ready !== next.tasks.ready || last.tasks.loadMoreDone !== next.tasks.loadMoreDone) return false;
+  if (offlineHostLabels(last) !== offlineHostLabels(next)) return false;
   const keys = Object.keys(next) as (keyof BoardController)[];
   return keys.length === Object.keys(last).length && keys.every((key) => LANE_BLIND.has(key) || last[key] === next[key]);
 }
@@ -1725,6 +1726,7 @@ function DesktopLaneView(props: DesktopLaneProps) {
     );
   }
 
+  const offlineLabels = offlineHostLabels(board);
   const loadingFirst = !ready || !drawn || (lane.initialLoading && count === 0);
   return clip(
     <View style={{ width: props.width, minHeight: 0, borderRadius: PANEL_RADIUS, backgroundColor: palette.panel, overflow: "hidden" }}>
@@ -1815,14 +1817,34 @@ function DesktopLaneView(props: DesktopLaneProps) {
             if (!board.params.query.trim() && isHistoryLane(lane.id) && lane.hasMore && !lane.loading) board.tasks.loadMoreDone();
           }}
           ListEmptyComponent={
-            <BoardEmptyState
-              theme={theme}
-              icon={LANE_EMPTY_ICON[lane.id]}
-              title={strings.laneEmpty[lane.id]}
-              hint={strings.laneEmptyHint[lane.id]}
-              narrow
-              style={{ marginTop: 36 }}
-            />
+            offlineLabels ? (
+              <BoardEmptyState
+                theme={theme}
+                icon="WifiOff"
+                title={strings.allHostsOfflineTitle}
+                hint={strings.allHostsOfflineBody(offlineLabels)}
+                narrow
+                style={{ marginTop: 36 }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => void board.tasks.refresh()}
+                  testID="board-offline-retry"
+                  style={{ marginTop: 6, paddingHorizontal: 14, paddingVertical: 8, borderRadius: 6, borderWidth: HAIRLINE, borderColor: colors.border }}
+                >
+                  <Text style={{ fontSize: F.sm, fontWeight: "500", color: colors.foreground }}>{strings.retry}</Text>
+                </Pressable>
+              </BoardEmptyState>
+            ) : (
+              <BoardEmptyState
+                theme={theme}
+                icon={LANE_EMPTY_ICON[lane.id]}
+                title={strings.laneEmpty[lane.id]}
+                hint={strings.laneEmptyHint[lane.id]}
+                narrow
+                style={{ marginTop: 36 }}
+              />
+            )
           }
           ListFooterComponentStyle={props.onBlank ? { flexGrow: 1 } : undefined}
           ListFooterComponent={

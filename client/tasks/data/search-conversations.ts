@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import type { PaseoApi } from "@getpaseo/client";
-import type { ConversationCursor, ConversationSearchInput, ConversationSearchPage } from "../../../shared/conversation-search";
+import { conversationSearchRpc, type ConversationCursor, type ConversationSearchInput, type ConversationSearchPage } from "../../../shared/conversation-search";
+import { rawAgentId } from "../host-id";
+import { getHostRpc } from "../host-rpc";
 import { LANE_ORDER, type LaneId, type LaneModel, type TaskCard } from "../model";
 import { taskSearchText } from "./search";
 import type { SearchCoverageControl, SearchPrompt } from "./search-first-prompts";
@@ -60,7 +62,18 @@ export function createConversationSearch(load: Loader): SearchCoverageControl & 
       const request = Promise.resolve().then(() => {
         if (generation !== run || query !== currentQuery || records.get(id) !== record) return null;
         const remaining = currentQuery.split(/\s+/).filter((word) => !taskSearchText(card).includes(word)).join(" ");
-        return load({ agentId: id, ...(card.subagent ? { parentAgentId: card.parent!.id } : {}), query: remaining || currentQuery, ...(record.cursor ? { cursor: record.cursor } : {}) });
+        const input: ConversationSearchInput = {
+          agentId: rawAgentId(card),
+          ...(card.subagent && card.parent ? { parentAgentId: rawAgentId({ id: card.parent.id }) } : {}),
+          query: remaining || currentQuery,
+          ...(record.cursor ? { cursor: record.cursor } : {}),
+        };
+        if (card.hostId !== undefined) {
+          const rpc = getHostRpc(card.hostId);
+          if (!rpc) return { match: null, nextCursor: null, unavailable: true, error: null } satisfies ConversationSearchPage;
+          return rpc.call(conversationSearchRpc, input);
+        }
+        return load(input);
       }).then((page) => {
         if (!page) return;
         if (generation !== run || query !== currentQuery || records.get(id) !== record) return;

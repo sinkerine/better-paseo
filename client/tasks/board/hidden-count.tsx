@@ -87,7 +87,7 @@ export function HiddenCount({ tasks, theme, language, fields, compact = false, h
         <StatusIcon kind={LANE_STATUS[group.lane]} size={14} theme={theme} />
         <Text style={{ color: theme.colors.foregroundMuted, fontWeight: "600" }}>{group.label} · {group.tasks.length}</Text>
       </Pressable>
-      {!collapsed.has(group.lane) ? group.tasks.map((task) => <TaskCardView key={task.id} card={task} fields={fields} theme={theme} compact={compact} language={language} hostId={hostId} permissionButtons={[]} stopPhase="idle" focused={false} highlighted={false} onReveal={noop} />) : null}
+      {!collapsed.has(group.lane) ? group.tasks.map((task) => <TaskCardView key={task.id} card={task} fields={fields} theme={theme} compact={compact} language={language} hostId={task.hostId ?? hostId} showHostBadge={Boolean(task.hostLabel) && new Set(tasks.map((t) => t.hostId).filter(Boolean)).size > 1} permissionButtons={[]} stopPhase="idle" focused={false} highlighted={false} onReveal={noop} />) : null}
     </View>)}
   </>;
   const touch = Platform.OS !== "web";

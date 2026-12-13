@@ -17,7 +17,7 @@ import { iconlessProjects, useRequestProjectIcons } from "./project-icons";
 import { detailScrollProps } from "../cards/detail-scrollbar";
 import { useLaneScrollbar } from "./lane-scrollbar";
 import { resolveBoardParams, toggleItem } from "./params";
-import { SORT_GROUPS, SORT_ICONS, sortDirectionIcon, sortDirections } from "./board-menus";
+import { SORT_GROUPS, SORT_ICONS, sortDirectionIcon, sortDirections, toggleHostSelection } from "./board-menus";
 import { sameSort, type BoardSort, type SortKey } from "./sort";
 import { sortOrderLabel } from "./strings";
 import type { BoardController } from "./use-board";
@@ -108,6 +108,46 @@ export function FilterSheetBody(props: {
       >
         <View onLayout={(event: LayoutChangeEvent) => (projectsY.current = event.nativeEvent.layout.height)} style={{ paddingHorizontal: 16, paddingTop: sortFirst ? 0 : 4 }}>
           {sortFirst ? <View style={{ paddingBottom: 8 }}>{sort}</View> : null}
+          {(board.hosts?.length ?? 0) > 1 ? (
+            <CollapsibleGroup title={strings.hosts} icon="Server" theme={theme} testID="filter-sheet-hosts" initiallyOpen>
+              <ChipWrap>
+                <Chip
+                  testID="filter-sheet-host-all"
+                  option={{ id: "all", label: strings.allHosts, count: board.hostStates.reduce((sum, h) => sum + h.taskCount, 0), on: board.hostScope === "all" }}
+                  theme={theme}
+                  pill={props.phone}
+                  leading={<Icon name="Server" size={16} color={colors.foregroundMuted} />}
+                  onPress={() => board.setHostScope("all")}
+                />
+                {board.hostStates.map((state) => {
+                  const dotColor = state.error || state.connectionStatus === "error"
+                    ? colors.statusDanger
+                    : state.connectionStatus === "online"
+                      ? colors.statusSuccess
+                      : state.connectionStatus === "connecting"
+                        ? colors.statusWarning
+                        : colors.foregroundMuted;
+                  const allHostIds = board.hostStates.map((h) => h.serverId);
+                  return (
+                    <Chip
+                      key={state.serverId}
+                      testID={`filter-sheet-host-${state.serverId}`}
+                      option={{
+                        id: state.serverId,
+                        label: state.connectionStatus === "online" ? state.label : `${state.label} (${strings.hostStatus[state.connectionStatus]})`,
+                        count: state.taskCount,
+                        on: board.hostScope !== "all" && board.selectedHostIds.includes(state.serverId),
+                      }}
+                      theme={theme}
+                      pill={props.phone}
+                      leading={<View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: dotColor }} />}
+                      onPress={() => board.setHostScope(toggleHostSelection(board.hostScope, state.serverId, allHostIds))}
+                    />
+                  );
+                })}
+              </ChipWrap>
+            </CollapsibleGroup>
+          ) : null}
           {props.hideSubtasksToggle ? null : (
             <ToggleRow
               icon={resolved.filters.hideSubtasks ? "List" : "Network"}
@@ -249,7 +289,10 @@ export function FilterSheetBody(props: {
       <View testID="filter-sheet-footer" style={{ paddingTop: 12, paddingHorizontal: 16, flexDirection: "row", gap: 10, borderTopWidth: HAIRLINE, borderTopColor: colors.border }}>
         <Pressable
           accessibilityRole="button"
-          onPress={() => setParams(clearedParams)}
+          onPress={() => {
+            board.setHostScope?.("all");
+            setParams(clearedParams);
+          }}
           testID="filter-sheet-reset"
           style={{ height: 44, paddingHorizontal: 18, borderRadius: 22, borderWidth: HAIRLINE, borderColor: colors.border, alignItems: "center", justifyContent: "center" }}
         >
@@ -391,12 +434,13 @@ function ChipWrap({ children }: { children: ReactNode }) {
   return <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>{children}</View>;
 }
 
-function Chip(props: { option: FilterOption; theme: PluginTheme; onPress(): void; leading?: ReactNode; hideCount?: boolean; pill?: boolean }) {
+function Chip(props: { option: FilterOption; theme: PluginTheme; onPress(): void; leading?: ReactNode; hideCount?: boolean; pill?: boolean; testID?: string }) {
   const colors = props.theme.colors;
   const scale = useTasksFontScale();
   const on = props.option.on;
   return (
     <Pressable
+      testID={props.testID}
       accessibilityRole="checkbox"
       accessibilityState={{ checked: on }}
       onPress={props.onPress}

@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from "react";
 import { Platform, View } from "react-native";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginSidebarItemProps } from "@getpaseo/plugin/client";
@@ -6,11 +6,13 @@ import { usePaseo, useSettings } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { TASKS_SETTINGS, effectiveCard, type SidebarCount, type TasksSettings } from "../../../shared/tasks-settings";
 import { StatusIcon, useTaskTokens } from "../cards";
-import { useTaskCounts, type CountScope } from "../data";
+import { type CountScope } from "../data";
+import { borrowPaseoClient, useConfiguredHosts, useMultiHostTaskCounts } from "../data/multi-host";
 import { firstPromptStoreFor } from "../data/first-prompt";
 import { subagentFirstPrompts } from "../data/subagent-timeline";
 import { conversationSearchFor } from "../data/search-conversations";
 import { useDeviceTasksPreferences } from "../device-preferences";
+import { normalizeHosts, resolveHostScope, sameHostScope } from "../host-id";
 import { LANE_STATUS, type TaskCard } from "../model";
 import { HOST_FONT, TaskText as Text, TasksTypography } from "../typography";
 import { useTasksLanguage } from "../i18n";
@@ -54,8 +56,36 @@ export function TasksSidebarEntry(props: PluginSidebarItemProps & { placeholder?
  * pointer over it or focus on web, a touch on iOS and Android. The host's
  * row takes no hover or press-in handler of its own.
  */
-function TasksRow(props: PluginSidebarItemProps & { label: string; trailing?: ReactNode }) {
-  const intent = useBoardIntent(usePaseo());
+function useWarmTargets(
+  host: { id: string; label: string },
+  primaryPaseo: PaseoApi,
+  selectedHostIds: "all" | readonly string[],
+  configuredHosts: ReturnType<typeof useConfiguredHosts>,
+) {
+  const hosts = useMemo(() => normalizeHosts(host, configuredHosts), [host.id, host.label, configuredHosts]);
+  const multiHost = hosts.length > 1;
+  return useMemo(() => {
+    const scopeSet = selectedHostIds === "all" ? null : new Set(selectedHostIds);
+    const targets: Array<{ api: PaseoApi; hostId?: string }> = [];
+    hosts.forEach((entry) => {
+      if (entry.status !== "online") return;
+      if (scopeSet && !scopeSet.has(entry.serverId)) return;
+      try {
+        const api = entry.serverId === host.id ? primaryPaseo : borrowPaseoClient(entry.serverId);
+        targets.push({ api, hostId: multiHost ? entry.serverId : undefined });
+      } catch {
+        // Ignore transient client lookup errors during warm-up.
+      }
+    });
+    return targets.length > 0 ? targets : primaryPaseo;
+  }, [hosts, selectedHostIds, host.id, primaryPaseo, multiHost]);
+}
+
+function TasksRow(props: PluginSidebarItemProps & { label: string; trailing?: ReactNode; selectedHostIds?: "all" | readonly string[] }) {
+  const paseo = usePaseo();
+  const configuredHosts = useConfiguredHosts();
+  const warmTargets = useWarmTargets(props.host, paseo, props.selectedHostIds ?? "all", configuredHosts);
+  const intent = useBoardIntent(warmTargets);
   return (
     <View {...intent}>
       <SidebarRow
@@ -74,11 +104,17 @@ function TasksRow(props: PluginSidebarItemProps & { label: string; trailing?: Re
  * last, and this device's hidden subtasks. A search counts the first
  * prompts loaded already, and follows them as they land.
  */
-function useBoardCountScope(paseo: PaseoApi, hostId: string, settings: TasksSettings): CountScope {
+function useBoardCountScope(paseo: PaseoApi, hostId: string, settings: TasksSettings): {
+  scope: CountScope;
+  hostScope: "all" | string[];
+  deviceReady: boolean;
+  updateDevice: ReturnType<typeof useDeviceTasksPreferences>["update"];
+} {
   const params = useSyncExternalStore(subscribeBoardParams, () => lastBoardParams(hostId), () => lastBoardParams(hostId));
   const shared = useSettings(TASKS_SETTINGS);
   const device = useDeviceTasksPreferences(shared.status === "ready" ? shared.values : null);
   const board = device.settings?.board ?? settings.board;
+  const hostScope = device.hostScope;
   const searching = params.query.trim() !== "";
   const prompts = firstPromptStoreFor(paseo);
   const conversations = conversationSearchFor(paseo);
@@ -92,7 +128,7 @@ function useBoardCountScope(paseo: PaseoApi, hostId: string, settings: TasksSett
   const promptsSnapshot = () => (searching ? `${prompts.version()}:${subagentFirstPrompts.version()}` : "");
   const promptsVersion = useSyncExternalStore(subscribePrompts, promptsSnapshot, promptsSnapshot);
   // A new scope (`promptsVersion` included) counts again.
-  return useMemo(() => {
+  const scope = useMemo(() => {
     const { filters } = resolveBoardParams(params, { hideSubtasks: board.hideSubtasks, doneWindow: board.doneWindow });
     if (!searching) return { filters };
     const firstMessage = (card: TaskCard) => {
@@ -102,13 +138,31 @@ function useBoardCountScope(paseo: PaseoApi, hostId: string, settings: TasksSett
     };
     return { filters, firstMessage };
   }, [params, board.hideSubtasks, board.doneWindow, searching, prompts, promptsVersion, conversations, conversationVersion]);
+  return { scope, hostScope, deviceReady: device.ready, updateDevice: device.update };
 }
 
 /** Needs input, running and review, in the board's lane order, as the board's filters leave them; needs input in the warning colour. */
 function CountedTasksRow(props: PluginSidebarItemProps & { label: string; mode: Exclude<SidebarCount, "none">; settings: TasksSettings }) {
   const paseo = usePaseo();
-  const scope = useBoardCountScope(paseo, props.host.id, props.settings);
-  const counts = useTaskCounts(paseo, props.mode === "all", scope);
+  const configuredHosts = useConfiguredHosts();
+  const hosts = useMemo(() => normalizeHosts(props.host, configuredHosts), [props.host.id, props.host.label, configuredHosts]);
+  const { scope, hostScope, deviceReady, updateDevice } = useBoardCountScope(paseo, props.host.id, props.settings);
+  const resolvedHostScope = useMemo(() => resolveHostScope(hostScope, hosts), [hostScope, hosts]);
+  useEffect(() => {
+    if (!deviceReady || hostScope === "all") return;
+    if (!sameHostScope(hostScope, resolvedHostScope.scope)) {
+      void updateDevice({ hostScope: resolvedHostScope.scope }).catch(() => {});
+    }
+  }, [deviceReady, hostScope, resolvedHostScope.scope, updateDevice]);
+  const counts = useMultiHostTaskCounts({
+    hosts,
+    selectedHostIds: resolvedHostScope.scope,
+    primaryHostId: props.host.id,
+    primaryPaseo: paseo,
+    getClient: borrowPaseoClient,
+    review: props.mode === "all",
+    scope,
+  });
   if (counts.ready) loadMark("counts.ready");
   const language = useTasksLanguage();
   const parts = sidebarCountParts(counts, counts.ready ? props.mode : "none");
@@ -149,7 +203,7 @@ function CountedTasksRow(props: PluginSidebarItemProps & { label: string; mode: 
         </View>
       </TasksTypography>
     ) : undefined;
-  return <TasksRow {...props} trailing={trailing} />;
+  return <TasksRow {...props} trailing={trailing} selectedHostIds={resolvedHostScope.scope} />;
 }
 
 function SidebarCountIndicator({ part, theme, language, color }: { part: SidebarCountPart; theme: PluginSidebarItemProps["theme"]; language: "en" | "zh"; color: string }) {

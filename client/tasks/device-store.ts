@@ -3,25 +3,69 @@ import { DEFAULT_OPEN_TASKS_SHORTCUT, validTasksShortcut } from "./shortcut-mode
 
 export const DEVICE_BOARD_FIELDS = ["hideSubtasks", "showArchived", "showEmptyGroups", "laneWidth"] as const;
 export const CARD_TITLE_LINE_COUNTS = ["1", "2", "3", "4", "all"] as const;
-const DEVICE_PREFERENCE_FIELDS = [...DEVICE_BOARD_FIELDS, "titleLines", "openShortcut"] as const;
+const DEVICE_PREFERENCE_FIELDS = [...DEVICE_BOARD_FIELDS, "titleLines", "openShortcut", "hostScope"] as const;
 export type CardTitleLineCount = (typeof CARD_TITLE_LINE_COUNTS)[number];
+export type HostScopePreference = "all" | string[];
 export const DEFAULT_CARD_TITLE_LINES: CardTitleLineCount = "2";
-export type DeviceBoardPreferences = Pick<TasksSettings["board"], (typeof DEVICE_BOARD_FIELDS)[number]> & { titleLines: CardTitleLineCount; openShortcut: string | null };
+export const DEFAULT_HOST_SCOPE: HostScopePreference = "all";
+export type DeviceBoardPreferences = Pick<TasksSettings["board"], (typeof DEVICE_BOARD_FIELDS)[number]> & {
+  titleLines: CardTitleLineCount;
+  openShortcut: string | null;
+  hostScope: HostScopePreference;
+};
 export interface DevicePreferenceStorage {
   read(): string | null | Promise<string | null>;
   write(value: string): void | Promise<void>;
 }
 
 export function deviceBoardPreferences(board: TasksSettings["board"]): DeviceBoardPreferences {
-  return { hideSubtasks: board.hideSubtasks, showArchived: board.showArchived, showEmptyGroups: board.showEmptyGroups, laneWidth: board.laneWidth, titleLines: DEFAULT_CARD_TITLE_LINES, openShortcut: DEFAULT_OPEN_TASKS_SHORTCUT };
+  return {
+    hideSubtasks: board.hideSubtasks,
+    showArchived: board.showArchived,
+    showEmptyGroups: board.showEmptyGroups,
+    laneWidth: board.laneWidth,
+    titleLines: DEFAULT_CARD_TITLE_LINES,
+    openShortcut: DEFAULT_OPEN_TASKS_SHORTCUT,
+    hostScope: DEFAULT_HOST_SCOPE,
+  };
+}
+
+function validHostScope(value: unknown): value is HostScopePreference {
+  if (value === "all") return true;
+  if (!Array.isArray(value) || value.length === 0) return false;
+  return value.every((entry) => typeof entry === "string" && entry.length > 0);
+}
+
+function samePreferenceValue<K extends keyof DeviceBoardPreferences>(left: DeviceBoardPreferences[K], right: DeviceBoardPreferences[K]): boolean {
+  if (Array.isArray(left) && Array.isArray(right)) {
+    return left.length === right.length && left.every((entry, index) => entry === right[index]);
+  }
+  return left === right;
 }
 
 function decode(raw: string): DeviceBoardPreferences {
   const value = JSON.parse(raw) as Partial<DeviceBoardPreferences>;
-  if (!value || typeof value.hideSubtasks !== "boolean" || typeof value.showArchived !== "boolean" || typeof value.showEmptyGroups !== "boolean" || !LANE_WIDTHS.includes(value.laneWidth!) || value.titleLines !== undefined && !CARD_TITLE_LINE_COUNTS.includes(value.titleLines) || value.openShortcut !== undefined && !validTasksShortcut(value.openShortcut)) {
+  if (
+    !value ||
+    typeof value.hideSubtasks !== "boolean" ||
+    typeof value.showArchived !== "boolean" ||
+    typeof value.showEmptyGroups !== "boolean" ||
+    !LANE_WIDTHS.includes(value.laneWidth!) ||
+    (value.titleLines !== undefined && !CARD_TITLE_LINE_COUNTS.includes(value.titleLines)) ||
+    (value.openShortcut !== undefined && !validTasksShortcut(value.openShortcut)) ||
+    (value.hostScope !== undefined && !validHostScope(value.hostScope))
+  ) {
     throw new Error("Invalid device Tasks preferences");
   }
-  return { hideSubtasks: value.hideSubtasks, showArchived: value.showArchived, showEmptyGroups: value.showEmptyGroups, laneWidth: value.laneWidth!, titleLines: value.titleLines ?? DEFAULT_CARD_TITLE_LINES, openShortcut: value.openShortcut === undefined ? DEFAULT_OPEN_TASKS_SHORTCUT : value.openShortcut };
+  return {
+    hideSubtasks: value.hideSubtasks,
+    showArchived: value.showArchived,
+    showEmptyGroups: value.showEmptyGroups,
+    laneWidth: value.laneWidth!,
+    titleLines: value.titleLines ?? DEFAULT_CARD_TITLE_LINES,
+    openShortcut: value.openShortcut === undefined ? DEFAULT_OPEN_TASKS_SHORTCUT : value.openShortcut,
+    hostScope: value.hostScope === undefined ? DEFAULT_HOST_SCOPE : value.hostScope === "all" ? "all" : [...value.hostScope],
+  };
 }
 
 /** The old host fields are migration input only; never send a device edit back to the daemon. */
@@ -90,7 +134,7 @@ export function createDeviceTasksStore(storage: DevicePreferenceStorage) {
       if (!state.ready || !state.values) return Promise.reject(new Error(state.error ?? "Device Tasks preferences are still loading"));
       const previous = state.values;
       const values = { ...previous, ...patch };
-      if (DEVICE_PREFERENCE_FIELDS.every((key) => previous[key] === values[key])) return Promise.resolve();
+      if (DEVICE_PREFERENCE_FIELDS.every((key) => samePreferenceValue(previous[key], values[key]))) return Promise.resolve();
       const ownRevision = ++revision;
       accept(values);
       const pending = writes.then(() => storage.write(JSON.stringify(values)));

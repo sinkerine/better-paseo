@@ -23,7 +23,7 @@ import { useReducedMotion } from "../../ui/use-reduced-motion";
 import { holdHostGestures } from "../../ui/hold-host-gestures";
 import { findHostHorizontalScroll } from "../../ui/host-horizontal-scroll";
 import { HAIRLINE, MOTION, boardPalette } from "./board-style";
-import { BoardEmptyState } from "./empty-state";
+import { BoardEmptyState, offlineHostLabels } from "./empty-state";
 import { CardCell, HoverPressable, NewCardsDot, NewCardsPill, RollingCount, RoundButton, LaneFilterHint, LoadMoreRow, SkeletonCard, WindowSegments, laneHue, useBreathing, useFreshIds } from "./board-parts";
 import { liftStyle, surfaceLift } from "../cards/surface-lift";
 import { pillDirection, useSeenCards, useTrackNewCards, useUnseenCards, useUnseenLanes } from "./new-cards";
@@ -90,7 +90,7 @@ export function PhoneBoard(props: {
   // Counted only while the sheet shows them: a filter pressed on the board does not count every card again.
   const filtersOpen = sheet?.kind === "filters";
   const options = useMemo(() => (filtersOpen ? buildFilterOptions(tasks, board.params) : null), [filtersOpen, tasks, board.params]);
-  const badge = activeFilterCount(board.params, board.defaults);
+  const badge = activeFilterCount(board.params, board.defaults) + ((board.hosts?.length ?? 0) > 1 && board.hostScope !== "all" ? 1 : 0);
   const { doneWindow, filters } = resolveBoardParams(board.params, board.defaults);
 
   // The tabs: a quarter of the bar each (a fifth with the archived lane), or
@@ -671,6 +671,8 @@ function DetailsSheetBodyView(props: DetailsSheetBodyProps) {
           key={card.id}
           searchQuery={board.params.query}
           card={card}
+          showHost={(board.hosts?.length ?? 0) > 1}
+          primaryHostId={board.hostId}
           theme={theme}
           language={board.language}
           strings={board.strings.sidebar}
@@ -930,7 +932,8 @@ const PhoneLane = memo(function PhoneLane(props: {
       </View>
     );
   }
-  const filtered = activeFilterCount(board.params, board.defaults) > 0;
+  const offlineLabels = offlineHostLabels(board);
+  const filtered = activeFilterCount(board.params, board.defaults) > 0 || ((board.hosts?.length ?? 0) > 1 && board.hostScope !== "all");
   const scrollActions = props.active !== false && viewportHeight > 0 && contentHeight > viewportHeight * 2;
   const endSpace = scrollActions ? LANE_END_SPACE_WITH_ACTIONS : LANE_END_SPACE;
   // A history lane with more pages ends at its loaded cards, and reaching them loads one more page as scrolling there does.
@@ -999,23 +1002,45 @@ const PhoneLane = memo(function PhoneLane(props: {
         if (!board.params.query.trim() && props.active !== false && isHistoryLane(lane.id) && lane.hasMore && !lane.loading) board.tasks.loadMoreDone();
       }}
       ListEmptyComponent={
-        <BoardEmptyState
-          theme={theme}
-          icon={LANE_EMPTY_ICON[lane.id]}
-          title={strings.laneEmpty[lane.id]}
-          hint={strings.laneEmptyHint[lane.id]}
-          style={{ marginTop: 36 }}
-        >
-          {filtered ? (
+        offlineLabels ? (
+          <BoardEmptyState
+            theme={theme}
+            icon="WifiOff"
+            title={strings.allHostsOfflineTitle}
+            hint={strings.allHostsOfflineBody(offlineLabels)}
+            style={{ marginTop: 36 }}
+          >
             <Pressable
               accessibilityRole="button"
-              onPress={() => board.setParams(clearedParams)}
+              onPress={() => void board.tasks.refresh()}
+              testID="board-offline-retry"
               style={{ marginTop: 6, height: 36, paddingHorizontal: 16, borderRadius: 18, borderWidth: HAIRLINE, borderColor: colors.border, justifyContent: "center" }}
             >
-              <Text style={{ fontSize: F.base, fontWeight: "500", color: colors.foreground }}>{strings.clearFilters}</Text>
+              <Text style={{ fontSize: F.base, fontWeight: "500", color: colors.foreground }}>{strings.retry}</Text>
             </Pressable>
-          ) : null}
-        </BoardEmptyState>
+          </BoardEmptyState>
+        ) : (
+          <BoardEmptyState
+            theme={theme}
+            icon={LANE_EMPTY_ICON[lane.id]}
+            title={strings.laneEmpty[lane.id]}
+            hint={strings.laneEmptyHint[lane.id]}
+            style={{ marginTop: 36 }}
+          >
+            {filtered ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  board.setHostScope?.("all");
+                  board.setParams(clearedParams);
+                }}
+                style={{ marginTop: 6, height: 36, paddingHorizontal: 16, borderRadius: 18, borderWidth: HAIRLINE, borderColor: colors.border, justifyContent: "center" }}
+              >
+                <Text style={{ fontSize: F.base, fontWeight: "500", color: colors.foreground }}>{strings.clearFilters}</Text>
+              </Pressable>
+            ) : null}
+          </BoardEmptyState>
+        )
       }
       ListFooterComponent={
         <View testID="phone-lane-footer">

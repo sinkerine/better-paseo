@@ -56,6 +56,7 @@ const en = {
   /** The card menu's Filter: the board shows only cards sharing this card's agent, workspace or project. */
   filter: "Filter",
   filterAgent: "Only this Agent",
+  filterHost: "Only this host",
   filterWorkspace: "Only this workspace",
   filterProject: "Only this project",
   archived: "Archived",
@@ -96,6 +97,7 @@ const en = {
   hint: {
     pair: (name: string, value: string) => `${name}: ${value}`,
     project: "Project",
+    host: "Host",
     workspace: "Workspace",
     status: "Status",
     stopped: "stopped manually",
@@ -125,6 +127,7 @@ const en = {
   } as Record<WorkspaceKind, string>,
   details: {
     project: "Project",
+    host: "Host",
     workspace: "Workspace",
     branch: "Branch",
     notGit: "Not a git directory",
@@ -312,6 +315,7 @@ const zh: CardStrings = {
   copyProject: "复制项目名称",
   filter: "筛选",
   filterAgent: "只看此 Agent",
+  filterHost: "只看此主机",
   filterWorkspace: "只看此工作区",
   filterProject: "只看此项目",
   archived: "已归档",
@@ -347,6 +351,7 @@ const zh: CardStrings = {
   hint: {
     pair: (name, value) => `${name}：${value}`,
     project: "项目",
+    host: "主机",
     workspace: "工作区",
     status: "状态",
     stopped: "已手动停止",
@@ -376,6 +381,7 @@ const zh: CardStrings = {
   },
   details: {
     project: "项目",
+    host: "主机",
     workspace: "工作区",
     branch: "分支",
     notGit: "非 git 目录",

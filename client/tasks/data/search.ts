@@ -1,4 +1,5 @@
 import type { TaskCard } from "../model";
+import { rawAgentId } from "../host-id";
 
 // Reuse text across queries, but invalidate it when the card's title changes.
 const texts = new WeakMap<TaskCard, { title: string; text: string }>();
@@ -9,11 +10,12 @@ export function taskSearchText(card: TaskCard): string {
   if (known?.title === card.title) return known.text;
   const { location } = card;
   const pr = location.pullRequest;
+  const rawId = rawAgentId(card);
   const text = [
-    card.title, location.projectName, location.workspaceTitle, location.workspaceName, location.branch,
+    card.title, card.hostLabel, location.projectName, location.workspaceTitle, location.workspaceName, location.branch,
     location.folderName, location.folder, location.cwd,
     ...card.labels.map((label) => label.name),
-    card.provider, card.providerLabel, card.model, card.modelLabel, card.id,
+    card.provider, card.providerLabel, card.model, card.modelLabel, rawId,
     pr?.number == null ? null : `#${pr.number}`, pr?.title, pr?.url,
   ].filter(Boolean).join(" ").toLowerCase();
   texts.set(card, { title: card.title, text });

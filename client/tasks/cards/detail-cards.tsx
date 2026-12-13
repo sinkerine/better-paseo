@@ -5,6 +5,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, ScrollView as SheetScrollView, useToast } from "@getpaseo/plugin/client/react-native";
 import { revealPathRpc } from "../../../shared/file-rpc";
+import { useHostRpc } from "../host-rpc";
 import { openLink } from "../../components/open-link";
 import { MarkdownView } from "../../components/markdown/markdown-view";
 import { variantMetrics } from "../../components/markdown/render/styles";
@@ -154,7 +155,7 @@ export interface DetailCardsStrings {
   back(title: string): string;
   stopRun: string;
   openTab: string;
-  property: { project: string; parent: string; branch: string; cwd: string; pr: string; labels: string };
+  property: { project: string; host?: string; parent: string; branch: string; cwd: string; pr: string; labels: string };
 }
 
 export interface DetailNotice {
@@ -171,6 +172,8 @@ export interface TaskDetailCardsProps extends TimeSource {
   theme: PluginTheme;
   language: TasksLanguage;
   strings: DetailCardsStrings;
+  showHost?: boolean;
+  primaryHostId?: string;
   /** Touch sizes: the phone's sheet, a tablet's sidebar. */
   touch?: boolean;
   /** Match the phone board's pills; tablet and desktop cards use the regular size. */
@@ -1271,12 +1274,17 @@ function Properties(props: Inner) {
   const details = cardText.details;
   const location = card.location;
   const input = useInputCapabilities();
-  const canOpenFolder = Platform.OS === "web" && !props.touch && !input.touch;
+  const hostRpc = useHostRpc(card.hostId);
+  const isRemote = Boolean(card.hostId && props.primaryHostId && card.hostId !== props.primaryHostId);
+  const canOpenFolder = Platform.OS === "web" && !props.touch && !input.touch && (!isRemote || hostRpc !== null);
   const revealPath = useRpc(revealPathRpc);
   const toast = useToast();
   const openFolder = async () => {
+    if (isRemote && !hostRpc) return;
     try {
-      const result = await revealPath({ cwd: location.cwd, path: location.cwd });
+      const result = hostRpc
+        ? await hostRpc.call(revealPathRpc, { cwd: location.cwd, path: location.cwd })
+        : await revealPath({ cwd: location.cwd, path: location.cwd });
       if (result.error) toast.error(details.openFolderError(result.error));
     } catch (error) {
       toast.error(details.openFolderError(error instanceof Error ? error.message : String(error)));
@@ -1290,13 +1298,27 @@ function Properties(props: Inner) {
   const common = { m, tokens, language: props.language, wide, searchQuery: props.searchQuery };
   const rows: React.ReactNode[] = [];
 
+  if (props.showHost && card.hostLabel) {
+    rows.push(
+      <PropertyRow
+        {...common}
+        key="host"
+        label={words.host ?? cardText.details.host}
+        lead={<Icon name="Server" size={16} color={tokens.foregroundMuted} />}
+        value={card.hostLabel}
+        lines={1}
+        testID="detail-host"
+      />,
+    );
+  }
+
   const placeName = location.projectName ?? location.workspaceName;
   if (placeName) {
     const kind = location.workspaceKind;
     const notes: Note[] = [];
     if (location.projectName && location.workspaceName) notes.push({ text: location.workspaceName });
     if (kind) notes.push({ text: cardText.kind[kind] });
-    rows.push(<PropertyRow {...common} key="place" label={words.project} lead={<ProjectIcon location={location} size={16} />} value={placeName} strong hyphens lines={2} notes={notes} testID="detail-place" />);
+    rows.push(<PropertyRow {...common} key="place" label={words.project} lead={<ProjectIcon location={location} size={16} hostId={card.hostId} />} value={placeName} strong hyphens lines={2} notes={notes} testID="detail-place" />);
   }
 
   if (location.branch) {
@@ -1791,14 +1813,17 @@ function TimelineTextBody(props: Inner & {
   // A file link opens in its default app (a folder in Finder) on the daemon's
   // machine, as the chat's do, instead of copying its path.
   const revealPath = useRpc(revealPathRpc);
+  const hostRpc = useHostRpc(props.card.hostId);
+  const isRemote = Boolean(props.card.hostId && props.primaryHostId && props.card.hostId !== props.primaryHostId);
   const toast = useToast();
   // Kept the same across renders: a new one would draw the prose again.
-  const reveal = useRef({ revealPath, toast, words, cwd: props.card.location.cwd });
-  reveal.current = { revealPath, toast, words, cwd: props.card.location.cwd };
+  const reveal = useRef({ revealPath, hostRpc, isRemote, toast, words, cwd: props.card.location.cwd });
+  reveal.current = { revealPath, hostRpc, isRemote, toast, words, cwd: props.card.location.cwd };
   const onRevealPath = useCallback((path: string) => {
-    const { revealPath: open, toast: notice, words: text, cwd } = reveal.current;
+    const { revealPath: open, hostRpc: remoteRpc, isRemote: remote, toast: notice, words: text, cwd } = reveal.current;
+    if (remote && !remoteRpc) return;
     const fail = (error: string) => notice.error(text.openLinkError(error));
-    open({ cwd, path })
+    (remoteRpc ? remoteRpc.call(revealPathRpc, { cwd, path }) : open({ cwd, path }))
       .then((result) => {
         if (result.error) fail(result.error);
       })

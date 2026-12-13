@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useSyncExternalStore } from "react";
-import type { SessionTokens } from "../../../shared/tasks-rpc";
+import { tasksSessionTokensRpc, type SessionTokens } from "../../../shared/tasks-rpc";
+import { encodeHostEntityId } from "../host-id";
+import { getHostRpc } from "../host-rpc";
 
 /**
  * The tokens a running task's whole session has used, for the details card's
@@ -46,14 +48,26 @@ export function subscribeSessionTokens(agentId: string, listener: () => void): (
   };
 }
 
-function startPoll(agentId: string): () => void {
+function resolveLoader(hostId?: string): SessionTokensLoader | null {
+  if (hostId !== undefined) {
+    const rpc = getHostRpc(hostId);
+    return rpc ? (agentId) => rpc.call(tasksSessionTokensRpc, { agentId }).then((result) => result.tokens) : null;
+  }
+  return loader;
+}
+
+function tokenKey(agentId: string, hostId?: string): string {
+  return hostId ? encodeHostEntityId(hostId, agentId) : agentId;
+}
+
+function startPoll(key: string, rawId: string, hostId?: string): () => void {
   let live = true;
   let timer: ReturnType<typeof setTimeout> | null = null;
   const read = () => {
-    const load = loader;
+    const load = resolveLoader(hostId);
     if (!load) return;
-    load(agentId)
-      .then((next) => { if (live) publish(agentId, next); })
+    load(rawId)
+      .then((next) => { if (live) publish(key, next); })
       .catch(() => {
         // An older server without `tasks.session-tokens`, or a failed read: no figure.
       })
@@ -69,9 +83,10 @@ function startPoll(agentId: string): () => void {
 }
 
 /** Keeps the agent's figure fresh while anyone holds it. */
-export function retainSessionTokens(agentId: string): () => void {
-  const poll = polls.get(agentId) ?? { holders: 0, stop: startPoll(agentId) };
-  polls.set(agentId, poll);
+export function retainSessionTokens(agentId: string, hostId?: string): () => void {
+  const key = tokenKey(agentId, hostId);
+  const poll = polls.get(key) ?? { holders: 0, stop: startPoll(key, agentId, hostId) };
+  polls.set(key, poll);
   poll.holders += 1;
   let released = false;
   return () => {
@@ -80,15 +95,15 @@ export function retainSessionTokens(agentId: string): () => void {
     poll.holders -= 1;
     if (poll.holders > 0) return;
     poll.stop();
-    if (polls.get(agentId) === poll) polls.delete(agentId);
+    if (polls.get(key) === poll) polls.delete(key);
   };
 }
 
 /** Null until read, when not active, or when the server has no figure. */
-export function useSessionTokens(agentId: string, active: boolean): SessionTokens | null {
-  const id = active && agentId ? agentId : null;
-  useEffect(() => (id === null ? undefined : retainSessionTokens(id)), [id]);
-  const subscribe = useCallback((listener: () => void) => (id === null ? () => {} : subscribeSessionTokens(id, listener)), [id]);
-  const get = useCallback(() => (id === null ? null : readSessionTokens(id)), [id]);
+export function useSessionTokens(agentId: string, active: boolean, hostId?: string): SessionTokens | null {
+  const key = active && agentId ? tokenKey(agentId, hostId) : null;
+  useEffect(() => (key === null ? undefined : retainSessionTokens(agentId, hostId)), [key, agentId, hostId]);
+  const subscribe = useCallback((listener: () => void) => (key === null ? () => {} : subscribeSessionTokens(key, listener)), [key]);
+  const get = useCallback(() => (key === null ? null : readSessionTokens(key)), [key]);
   return useSyncExternalStore(subscribe, get, get);
 }

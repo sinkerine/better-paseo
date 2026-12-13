@@ -1,6 +1,8 @@
 import React from "react";
+import { View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { LANE_WIDTHS, type LaneWidth } from "../../../shared/tasks-settings";
+import type { HostBoardStatus } from "../data/multi-host";
 import { BrandMark, ProjectIcon, TagMark, foldPath, taskTokens, tildePath } from "../cards";
 import { FILTER_ICONS, type ActiveChip, type ChipGroup, type FilterOption, type ProjectOption, type ShownFilterOptions } from "./filter-options";
 import type { BoardParams } from "./params";
@@ -119,16 +121,85 @@ const PROJECT_PATH_COLUMNS = Math.floor((PROJECT_MENU_WIDTH - 2 * MENU.inset - 2
  * as "~" and a long middle folded to "…/" (a web Text cannot ellipsize at
  * the head or middle); a click picks or drops all its workspaces.
  */
+function hostStatusColor(state: HostBoardStatus, theme: PluginTheme): string {
+  if (state.error || state.connectionStatus === "error") return theme.colors.statusDanger;
+  if (state.connectionStatus === "online") return theme.colors.statusSuccess;
+  if (state.connectionStatus === "connecting") return theme.colors.statusWarning;
+  return theme.colors.foregroundMuted;
+}
+
+export function toggleHostSelection(hostScope: "all" | readonly string[], serverId: string, allHostIds: readonly string[]): "all" | string[] {
+  if (hostScope === "all") return [serverId];
+  const next = hostScope.includes(serverId) ? hostScope.filter((id) => id !== serverId) : [...hostScope, serverId];
+  if (next.length === 0 || next.length >= allHostIds.length) return "all";
+  return next;
+}
+
+export function hostMenuSections(
+  hostStates: readonly HostBoardStatus[],
+  hostScope: "all" | readonly string[],
+  selectedHostIds: readonly string[],
+  theme: PluginTheme,
+  strings: BoardStrings,
+  setHostScope: (next: "all" | string[]) => void,
+): MenuSection[] {
+  const allHostIds = hostStates.map((h) => h.serverId);
+  return [
+    {
+      key: "all-hosts",
+      items: [
+        {
+          key: "all",
+          label: strings.allHosts,
+          icon: "Server",
+          checked: hostScope === "all",
+          keepOpen: true,
+          onSelect: () => setHostScope("all"),
+        },
+      ],
+    },
+    {
+      key: "hosts",
+      items: hostStates.map((state) => {
+        const dotColor = hostStatusColor(state, theme);
+        const detail = state.error
+          ? state.error
+          : state.connectionStatus !== "online"
+            ? strings.hostStatus[state.connectionStatus]
+            : undefined;
+        const hint = state.connectionStatus === "online"
+          ? (state.ready ? String(state.taskCount) : "…")
+          : strings.hostStatus[state.connectionStatus];
+        return {
+          key: state.serverId,
+          label: state.label,
+          leading: <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: dotColor }} />,
+          ...(detail ? { detail } : null),
+          hint,
+          checked: hostScope !== "all" && selectedHostIds.includes(state.serverId),
+          keepOpen: true,
+          onSelect: () => setHostScope(toggleHostSelection(hostScope, state.serverId, allHostIds)),
+        };
+      }),
+    },
+  ];
+}
+
 export function projectMenuSections(options: ShownFilterOptions, strings: BoardStrings, hostId: string, toggle: (project: ProjectOption) => void): MenuSection[] {
   const projects = options.projects;
   if (projects.length === 0) return emptySection(strings.noOptions);
+  const nameCounts = new Map<string, number>();
+  projects.forEach((p) => nameCounts.set(p.label, (nameCounts.get(p.label) ?? 0) + 1));
   return [
     {
       key: "projects",
       items: projects.map((project) => {
-        const item = optionItem(project, () => toggle(project), { leading: <ProjectIcon location={project.group} size={16} hostId={hostId} /> });
+        const item = optionItem(project, () => toggle(project), { leading: <ProjectIcon location={project.group} size={16} hostId={project.group.hostId ?? hostId} /> });
         const path = project.group.projectPath;
-        return path ? { ...item, detail: foldPath(tildePath(path), PROJECT_PATH_COLUMNS, 1) } : item;
+        const folded = path ? foldPath(tildePath(path), PROJECT_PATH_COLUMNS, 1) : undefined;
+        const ambiguous = (nameCounts.get(project.label) ?? 0) > 1 && project.group.hostLabel;
+        const detail = ambiguous ? (folded ? `${project.group.hostLabel} · ${folded}` : project.group.hostLabel) : folded;
+        return detail ? { ...item, detail } : item;
       }),
     },
   ];
@@ -137,12 +208,17 @@ export function projectMenuSections(options: ShownFilterOptions, strings: BoardS
 /** Workspaces under a titled group per project (Linear's section headers), not a submenu per project: one click per workspace. */
 export function workspaceMenuSections(options: ShownFilterOptions, theme: PluginTheme, strings: BoardStrings, hostId: string, toggle: (id: string) => void): MenuSection[] {
   if (options.workspaceGroups.length === 0) return emptySection(strings.noOptions);
-  return options.workspaceGroups.map((group) => ({
-    key: group.projectId || "missing",
-    title: group.projectName,
-    titleLeading: group.projectId ? <ProjectIcon location={group} size={14} hostId={hostId} /> : undefined,
-    items: group.items.map((item) => optionItem(item, toggle, { icon: FILTER_ICONS.workspace })),
-  }));
+  const nameCounts = new Map<string, number>();
+  options.workspaceGroups.forEach((g) => nameCounts.set(g.projectName, (nameCounts.get(g.projectName) ?? 0) + 1));
+  return options.workspaceGroups.map((group) => {
+    const ambiguous = (nameCounts.get(group.projectName) ?? 0) > 1 && group.hostLabel;
+    return {
+      key: group.projectId || "missing",
+      title: ambiguous ? `${group.projectName} · ${group.hostLabel}` : group.projectName,
+      titleLeading: group.projectId ? <ProjectIcon location={group} size={14} hostId={group.hostId ?? hostId} /> : undefined,
+      items: group.items.map((item) => optionItem(item, toggle, { icon: FILTER_ICONS.workspace })),
+    };
+  });
 }
 
 export function agentMenuSections(options: ShownFilterOptions, theme: PluginTheme, strings: BoardStrings, toggle: (id: string) => void): MenuSection[] {

@@ -31,6 +31,7 @@ import { loadMark } from "../debug/load-marks";
 import { deviceTasksStore } from "./device-preferences";
 import { deviceBoardPreferences } from "./device-store";
 import { bindTasksShortcut } from "./open-shortcut";
+import { createHostRpcBridge, registerHostRpc } from "./host-rpc";
 
 /** The board's screen id; `openScreen({ screenId: TASKS_SCREEN_ID })` opens it. */
 export const TASKS_SCREEN_ID = "tasks";
@@ -57,6 +58,21 @@ export function contributeTasks(client: PluginClientContext): () => void {
   // board, or after startup for the sidebar row. Its data layer reads from
   // this host's plugin server once it is here.
   setChunkClient(client);
+  const rpcBridge = createHostRpcBridge(client);
+  const rpcCleanups: Array<() => void> = [];
+  const registeredRpcHosts = new Set<string>();
+  const registerOwnRpc = (serverId: string | null | undefined) => {
+    if (!live || !serverId || registeredRpcHosts.has(serverId)) return;
+    registeredRpcHosts.add(serverId);
+    rpcCleanups.push(registerHostRpc(serverId, rpcBridge));
+  };
+  const hostsApi = (client as { paseo?: { hosts?: { list?: () => Promise<{ self?: { serverId?: string } }> } } }).paseo?.hosts;
+  if (typeof hostsApi?.list === "function") {
+    void Promise.resolve()
+      .then(() => hostsApi.list!())
+      .then((result) => registerOwnRpc(result?.self?.serverId))
+      .catch(() => {});
+  }
   let stopData: (() => void) | null = null;
   const startData = () => {
     const chunk = chunkNow();
@@ -188,6 +204,9 @@ export function contributeTasks(client: PluginClientContext): () => void {
     unsubscribeChunk();
     stopData?.();
     stopData = null;
+    for (const unregister of rpcCleanups) unregister();
+    rpcCleanups.length = 0;
+    registeredRpcHosts.clear();
     setChunkClient(null);
   };
 }

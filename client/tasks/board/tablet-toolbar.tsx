@@ -71,7 +71,7 @@ export function TabletToolbar(props: {
     ? Math.min(props.width - menuWidth(320, scale, props.width - 24) - 12, Math.max(12, toolbarWidth - actionLayout.x - filterAnchor.x - filterAnchor.width))
     : 12;
   const resolved = resolveBoardParams(board.params, board.defaults);
-  const count = activeFilterCount(board.params, board.defaults);
+  const count = activeFilterCount(board.params, board.defaults) + ((board.hosts?.length ?? 0) > 1 && board.hostScope !== "all" ? 1 : 0);
   const textStyle = { fontSize: F.base, fontWeight: "600" as const, color: colors.foreground, fontVariant: ["tabular-nums" as const] };
   const openPage = (next: ViewPage | null) => { setTrail([]); setPage(next); };
   const closeEmptySearch = () => { if (!board.params.query) setSearchOpen(false); };

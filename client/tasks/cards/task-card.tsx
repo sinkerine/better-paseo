@@ -155,6 +155,8 @@ export interface TaskCardViewProps extends CardCallbacks {
   copyable?: boolean;
   /** The host's id: with the project id it keys the project icon's colour, as Paseo's sidebar does. */
   hostId?: string;
+  /** Show the card's host badge in `metaRow` (true only when viewing >1 host or a non-primary host). */
+  showHostBadge?: boolean;
 }
 
 const WEB = Platform.OS === "web";
@@ -830,7 +832,8 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
   if (layout.project && location.projectName) metaParts.push(location.projectName);
   if (layout.workspace && location.workspaceName) metaParts.push(location.workspaceName);
   const metaText = query ? searchBreadcrumb(layout.project ? location.projectName ?? "" : "", layout.workspace ? location.workspaceName ?? "" : "", query, metaWidth ? Math.floor(metaWidth / (m.metaSize * scale * 0.65)) : 35) : metaParts.join(SEPARATOR);
-  const hasMeta = metaText !== "" || card.parent !== null;
+  const hostBadgeLabel = props.showHostBadge && card.hostLabel ? card.hostLabel : null;
+  const hasMeta = hostBadgeLabel !== null || metaText !== "" || card.parent !== null;
   const corner = cornerLayout(m, scale, borderWidth);
   const hit = issue ? warningHit(m, hasMeta ? m.metaLine : m.titleLine, scale) : null;
 
@@ -891,6 +894,29 @@ function TaskCardViewImpl(given: TaskCardViewProps) {
           {...hintProps(location.projectName ? hint("project", () => pair(strings.hint.project, location.projectName!)) : undefined)}
         >
           <ProjectIcon location={location} size={m.icon} hostId={props.hostId} />
+        </View>
+      ) : null}
+      {hostBadgeLabel ? (
+        <View
+          testID="task-card-host-badge"
+          {...hintProps(hint("host", () => pair(strings.hint.host, hostBadgeLabel)))}
+          style={{
+            flexShrink: 0,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 3,
+            paddingHorizontal: 5,
+            paddingVertical: 1,
+            borderRadius: 4,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: tokens.card.pillBorder,
+            backgroundColor: tokens.card.pillFill,
+          }}
+        >
+          <Icon name="Server" size={Math.max(10, Math.round(m.metaSize * scale * 0.85))} color={muted} />
+          <Text numberOfLines={1} style={[text(Math.max(10, m.metaSize - 1), m.metaLine, muted), { flexShrink: 0 }]}>
+            {mark(hostBadgeLabel)}
+          </Text>
         </View>
       ) : null}
       <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center" }} onLayout={query ? (event) => { fit("row")?.(event); setMetaWidth(event.nativeEvent.layout.width); } : fit("row")} testID="task-card-meta-body">

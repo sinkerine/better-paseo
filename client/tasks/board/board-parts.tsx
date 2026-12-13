@@ -11,6 +11,7 @@ import { liftStyle, scaleStyle, surfaceLift, type LiftSize, type PressInput } fr
 import { usePressCue } from "../cards/action-pressable";
 import { TaskCardView, taskTokens, type CardCallbacks } from "../cards";
 import { useTodoSummary } from "../data/todo-summary";
+import { rawAgentId } from "../host-id";
 import { SpinnerRing } from "../cards/status-icon";
 import { tipProps } from "../cards/card-hints";
 import type { LaneId, TaskCard } from "../model";
@@ -234,6 +235,7 @@ export function LoadMoreRow(props: {
         {props.sortedLoadedOnly ? props.strings.sortedAmong(props.shown) : props.strings.shown(props.shown)}
       </Text>
       <HoverPressable
+        testID="load-more-button"
         accessibilityRole="button"
         disabled={props.loading}
         onPress={props.onPress}
@@ -407,7 +409,7 @@ export interface CardCellProps {
  */
 export function CardCell(props: CardCellProps) {
   const { card, board, register } = props;
-  const todo = useTodoSummary(board.paseo, card.id, board.visible && !card.subagent && !card.closed && board.fields.plan, !props.copy);
+  const todo = useTodoSummary(board.paseoFor?.(card.hostId) ?? board.paseo, rawAgentId(card), board.visible && !card.subagent && !card.closed && board.fields.plan, !props.copy);
   const searchPrompt = useSyncExternalStore(
     board.params.query.trim() ? board.searchStatus.subscribe : () => () => {},
     () => board.params.query.trim() ? board.searchStatus.prompt(card) : undefined,
@@ -463,8 +465,13 @@ export function CardCell(props: CardCellProps) {
             clock={board.clock}
             language={board.language}
             animated={board.visible}
-            hostId={board.hostId}
+            hostId={card.hostId ?? board.hostId}
+            showHostBadge={board.showHostBadge}
             {...(props.callbacks ?? board.callbacks)}
+            {...(board.stop?.canStop && !board.stop.canStop(card) ? { onStop: undefined } : null)}
+            {...(board.read?.canRead && !board.read.canRead(card) ? { onRead: undefined } : null)}
+            {...(board.unread?.canUnread && !board.unread.canUnread(card) ? { onUnread: undefined } : null)}
+            {...(board.unarchive?.canUnarchive && card.parent && !board.unarchive.canUnarchive(card.parent.id) ? { onUnarchive: undefined } : null)}
           />
         </EnterOnMount>
         <Animated.View

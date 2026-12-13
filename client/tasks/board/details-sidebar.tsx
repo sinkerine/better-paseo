@@ -17,6 +17,7 @@ import { lastHumanMessageVersion, useLastHumanMessage } from "../data/last-human
 import { lastMessageVersion, useLastMessage } from "../data/last-message";
 import { useSessionTokens } from "../data/session-tokens";
 import { useSubagentTimeline } from "../data/subagent-timeline";
+import { rawAgentId } from "../host-id";
 import { FILTER_ICONS, buildFilterOptions, clearedParams, filterSummary, shownFilterOptions, toggleProject, type FilterOption, type ShownFilterOptions } from "./filter-options";
 import { RollingCount, RollingTotal } from "./board-parts";
 import { useRequestProjectIcons } from "./project-icons";
@@ -68,7 +69,7 @@ export const DetailsSidebar = memo(DetailsSidebarView);
  * time, 25-60 ms on an Android foldable. Any other field is compared, so one
  * added later draws the details again rather than leaving them stale.
  */
-const DETAILS_BLIND: ReadonlySet<string> = new Set(["lanes", "hidden", "hiddenSubtasks", "total", "tasks", "searchStatus"]);
+const DETAILS_BLIND: ReadonlySet<string> = new Set(["lanes", "hidden", "hiddenSubtasks", "total", "tasks", "searchStatus", "hostStates"]);
 
 /** The board as a card's details read it: equal but for `DETAILS_BLIND` (the caller compares the card itself). */
 export function sameDetailsBoard(last: BoardController, next: BoardController): boolean {
@@ -80,19 +81,25 @@ export function sameDetailsBoard(last: BoardController, next: BoardController): 
 
 /** The action bar's part of a card's details: what it can do now. */
 function detailActions(board: BoardController, card: TaskCard) {
-  const stopAvailable = !!board.callbacks.onStop && (card.stoppable || activeStopChildren(card).length > 0);
+  const stopAllowed = !board.stop?.canStop || board.stop.canStop(card);
+  const stopAvailable = stopAllowed && !!board.callbacks.onStop && (card.stoppable || activeStopChildren(card).length > 0);
+  const readAllowed = !board.read?.canRead || board.read.canRead(card);
+  const unreadAllowed = !board.unread?.canUnread || board.unread.canUnread(card);
+  const unarchiveAllowed = !board.unarchive?.canUnarchive || board.unarchive.canUnarchive(card.parent?.id ?? card.id);
   return {
     card,
+    showHost: (board.hosts?.length ?? 0) > 1,
+    primaryHostId: board.hostId,
     language: board.language,
     strings: board.strings.sidebar,
     onOpen: board.callbacks.onOpen,
     stop: stopAvailable ? { phase: board.stop.phase(card.id), onPress: () => board.callbacks.onStop?.(card, { withChildren: !card.stoppable }) } : null,
     permissionButtons: board.buttonsFor(card),
     onPermission: (button: Parameters<NonNullable<typeof board.callbacks.onPermission>>[1]) => board.callbacks.onPermission?.(card, button),
-    unarchive: board.unarchive.available ? board.unarchive : null,
+    unarchive: board.unarchive.available && unarchiveAllowed ? board.unarchive : null,
     archive: board.archive,
-    markRead: board.read.available ? board.read : null,
-    markUnread: board.unread ?? null,
+    markRead: board.read.available && readAllowed ? board.read : null,
+    markUnread: unreadAllowed ? (board.unread ?? null) : null,
   };
 }
 
@@ -280,8 +287,14 @@ function SidebarCardMenu(props: { board: BoardController; card: TaskCard; theme:
   const callbacks = board.callbacks;
   const title = useTitleUpdateState(callbacks.titleUpdates, card.id);
   const children = activeStopChildren(card).length;
-  const canStop = (card.stoppable || children > 0) && !!callbacks.onStop;
-  return <CardContextMenu point={props.point} card={card} theme={props.theme} strings={cardStrings(board.language)} onClose={props.onClose} actions={{
+  const stopAllowed = !board.stop?.canStop || board.stop.canStop(card);
+  const readAllowed = !board.read?.canRead || board.read.canRead(card);
+  const unreadAllowed = !board.unread?.canUnread || board.unread.canUnread(card);
+  const unarchiveAllowed = !board.unarchive?.canUnarchive || board.unarchive.canUnarchive(card.id);
+  const canStop = stopAllowed && (card.stoppable || children > 0) && !!callbacks.onStop;
+  const hostCount = board.hosts?.length ?? 0;
+  const hostSelected = hostCount > 1 && board.hostScope !== "all" && board.selectedHostIds?.length === 1 && board.selectedHostIds[0] === card.hostId;
+  return <CardContextMenu point={props.point} card={card} theme={props.theme} primaryHostId={board.hostId} paseo={board.paseoFor?.(card.hostId) ?? board.paseo} strings={cardStrings(board.language)} onClose={props.onClose} actions={{
     autoTitle: callbacks.titleUpdates ? () => callbacks.titleUpdates?.start(card.id) : undefined,
     autoTitlePending: title.state === "running" || board.callbacks.titleUpdates?.revealing().has(card.id),
     open: callbacks.onOpen && !card.subagent ? () => callbacks.onOpen?.(card.id) : undefined,
@@ -290,11 +303,12 @@ function SidebarCardMenu(props: { board: BoardController; card: TaskCard; theme:
     stop: canStop && board.stop.phase(card.id) !== "stopping" ? (withChildren) => callbacks.onStop?.(card, { withChildren, dialog: true }) : undefined,
     children: canStop && card.stoppable ? children : 0,
     childrenOnly: !card.stoppable,
-    read: !canStop && card.readable && callbacks.onRead && !board.read.pending(card.id) ? () => callbacks.onRead?.(card) : undefined,
-    unread: card.lane === "done" && !card.archived && !card.subagent && callbacks.onUnread && !board.unread?.pending(card.id) ? () => callbacks.onUnread?.(card) : undefined,
-    unarchive: card.archived === "agent" && callbacks.onUnarchive ? () => callbacks.onUnarchive?.(card.id) : undefined,
+    read: !canStop && readAllowed && card.readable && callbacks.onRead && !board.read.pending(card.id) ? () => callbacks.onRead?.(card) : undefined,
+    unread: unreadAllowed && card.lane === "done" && !card.archived && !card.subagent && callbacks.onUnread && !board.unread?.pending(card.id) ? () => callbacks.onUnread?.(card) : undefined,
+    unarchive: unarchiveAllowed && card.archived === "agent" && callbacks.onUnarchive ? () => callbacks.onUnarchive?.(card.id) : undefined,
     archive: card.lane === "done" && !card.archived && callbacks.onArchive && !board.archive.pending(card.id) ? () => callbacks.onArchive?.(card.id) : undefined,
     filters: callbacks.onFilter && callbacks.filterState ? { state: callbacks.filterState(card), select: (by) => callbacks.onFilter?.(card, by) } : undefined,
+    filterHost: hostCount > 1 && card.hostId ? { checked: hostSelected, onSelect: () => board.setHostScope?.(hostSelected ? "all" : [card.hostId!]) } : undefined,
   }} />;
 }
 
@@ -313,17 +327,20 @@ export function useDetailReads(board: BoardController, card: TaskCard | undefine
   const subagent = card?.subagent ? card : undefined;
   const agent = card && !card.subagent ? card : undefined;
   const shown = agent !== undefined;
-  const firstPrompt = useFirstPrompt(board.paseo, agent?.id ?? "", shown);
-  const humanMessage = useLastHumanMessage(board.paseo, agent?.id ?? "", agent ? lastHumanMessageVersion(agent) : "", shown);
+  const targetPaseo = board.paseoFor?.(card?.hostId) ?? board.paseo;
+  const rawId = agent ? rawAgentId(agent) : "";
+  const firstPrompt = useFirstPrompt(targetPaseo, rawId, shown);
+  const humanMessage = useLastHumanMessage(targetPaseo, rawId, agent ? lastHumanMessageVersion(agent) : "", shown);
   const live = board.visible && agent !== undefined && turnRunning(agent) && agent.closed !== true;
-  const lastMessage = useLastMessage(board.paseo, agent?.id ?? "", agent ? lastMessageVersion(agent) : "", shown, live);
-  const sessionTokens = useSessionTokens(agent?.id ?? "", agent !== undefined && turnRunning(agent) && agent.closed !== true);
+  const lastMessage = useLastMessage(targetPaseo, rawId, agent ? lastMessageVersion(agent) : "", shown, live);
+  const sessionTokens = useSessionTokens(rawId, agent !== undefined && turnRunning(agent) && agent.closed !== true, agent?.hostId);
   const subagentReads = useSubagentTimeline(
     {
-      id: subagent?.id ?? "",
-      parentId: subagent?.parent?.id ?? "",
+      id: subagent ? rawAgentId(subagent) : "",
+      parentId: subagent?.parent ? rawAgentId({ id: subagent.parent.id }) : "",
       running: subagent?.status === "running",
       version: subagent ? `${subagent.status}|${subagent.timing.updatedAt}` : "",
+      hostId: subagent?.hostId,
     },
     subagent !== undefined,
   );

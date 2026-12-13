@@ -21,6 +21,8 @@ export interface BoardParams {
   doneWindow: DoneWindow | null;
   /** One order for every lane; null keeps each lane's own (the spec's). Not a filter: clearing filters keeps it. */
   sort: BoardSort | null;
+  /** Transient host-scope override from route params; absent/null follows the device preference. */
+  hosts?: string[] | null;
 }
 
 export const EMPTY_PARAMS: BoardParams = {
@@ -40,7 +42,7 @@ export interface BoardDefaults {
 }
 
 // Short keys: params ride in the screen's URL.
-const KEY = { query: "q", workspaceIds: "ws", providers: "agent", labels: "label", hideSubtasks: "sub", doneWindow: "win", sort: "sort" } as const;
+const KEY = { query: "q", workspaceIds: "ws", providers: "agent", labels: "label", hideSubtasks: "sub", doneWindow: "win", sort: "sort", hosts: "hosts" } as const;
 
 /** A list as one param: each item URI-encoded, so ids and label names may hold commas. */
 function encodeList(values: readonly string[]): string {
@@ -74,6 +76,7 @@ export function encodeBoardParams(params: BoardParams): PluginScreenParams {
   if (params.doneWindow !== null) out[KEY.doneWindow] = params.doneWindow;
   const sort = encodeSort(params.sort);
   if (sort) out[KEY.sort] = sort;
+  if (params.hosts?.length) out[KEY.hosts] = encodeList(params.hosts);
   return out;
 }
 
@@ -85,6 +88,7 @@ export function decodeBoardParams(params: PluginScreenParams | null | undefined)
   };
   const sub = read(KEY.hideSubtasks);
   const win = read(KEY.doneWindow);
+  const hosts = decodeList(read(KEY.hosts));
   return {
     query: read(KEY.query)?.trim() ?? "",
     workspaceIds: decodeList(read(KEY.workspaceIds)),
@@ -93,6 +97,7 @@ export function decodeBoardParams(params: PluginScreenParams | null | undefined)
     hideSubtasks: sub === "1" ? true : sub === "0" ? false : null,
     doneWindow: (DONE_WINDOWS as readonly string[]).includes(win ?? "") ? (win as DoneWindow) : null,
     sort: decodeSort(read(KEY.sort)),
+    ...(hosts.length ? { hosts } : null),
   };
 }
 

@@ -29,34 +29,51 @@ export const INTENT_GRACE_MS = 10_000;
 export const HOVER_INTENT_MS = 80;
 export const BOARD_LINGER_MS = 30_000;
 
+export interface WarmHostTarget {
+  readonly api: PaseoApi;
+  readonly hostId?: string;
+}
+
+type WarmTargetInput = PaseoApi | readonly (PaseoApi | WarmHostTarget)[];
+
+function normalizeWarmTargets(input: WarmTargetInput): WarmHostTarget[] {
+  const list = Array.isArray(input) ? input : [input];
+  return list.map((item) => ("api" in item ? item : { api: item }));
+}
+
 /** Intent began: open the board's subscriptions, or keep them open with no deadline. */
-export function warmBoard(paseo: PaseoApi): void {
+export function warmBoard(target: WarmTargetInput): void {
   if (tasksEnabled() !== true) return;
-  holdTasks(paseo, "intent", null);
+  normalizeWarmTargets(target).forEach(({ api, hostId }) => {
+    holdTasks(api, "intent", null, hostId);
+  });
 }
 
 /** Intent ended without a board, or with one: let the warm subscriptions go after the grace period. */
-export function coolBoard(paseo: PaseoApi): void {
-  if (hasTasksHold(paseo, "intent")) holdTasks(paseo, "intent", INTENT_GRACE_MS);
+export function coolBoard(target: WarmTargetInput): void {
+  normalizeWarmTargets(target).forEach(({ api, hostId }) => {
+    if (hasTasksHold(api, "intent", hostId)) holdTasks(api, "intent", INTENT_GRACE_MS, hostId);
+  });
 }
 
 /** A board lets go of its subscriptions: keep them a while for a quick reopen. */
-export function lingerBoard(paseo: PaseoApi): void {
+export function lingerBoard(paseo: PaseoApi, hostId?: string): void {
   if (tasksEnabled() !== true) return;
-  holdTasks(paseo, "linger", BOARD_LINGER_MS);
+  holdTasks(paseo, "linger", BOARD_LINGER_MS, hostId);
 }
 
 /**
  * The Command Center item opens the board from outside React, where there
- * is no `PaseoApi`; the sidebar entry lends it the one it reads (this bundle
- * runs per host). Selecting the item then sends the board's requests before
- * the screen mounts.
+ * is no `PaseoApi`; the sidebar entry lends it the ones it reads.
+ * Selecting the item then sends the board's requests before the screen mounts.
  */
-let entryApi: PaseoApi | null = null;
+let entryTargets: WarmHostTarget[] = [];
 
 export function prefetchBoardFromCommand(): void {
-  if (!entryApi || tasksEnabled() !== true) return;
-  holdTasks(entryApi, "intent", INTENT_GRACE_MS);
+  if (entryTargets.length === 0 || tasksEnabled() !== true) return;
+  entryTargets.forEach(({ api, hostId }) => {
+    holdTasks(api, "intent", INTENT_GRACE_MS, hostId);
+  });
 }
 
 /** The board was turned off: drop every warm hold now. */
@@ -74,10 +91,10 @@ type IntentProps = Pick<ViewProps, "onPointerEnter" | "onPointerLeave" | "onFocu
  * once. One hold per store whatever fires, so repeated hovers open nothing
  * twice.
  */
-export function useBoardIntent(paseo: PaseoApi): IntentProps {
+export function useBoardIntent(target: WarmTargetInput): IntentProps {
   const active = useRef(false);
-  const latest = useRef(paseo);
-  latest.current = paseo;
+  const latest = useRef(target);
+  latest.current = target;
   const start = useCallback(() => {
     active.current = true;
     warmBoard(latest.current);
@@ -105,12 +122,15 @@ export function useBoardIntent(paseo: PaseoApi): IntentProps {
     active.current = false;
     coolBoard(latest.current);
   }, [cancelHover]);
+  const targets = normalizeWarmTargets(target);
+  const targetKey = targets.map((item) => item.hostId ?? "").join("\u001f");
   useEffect(() => {
-    entryApi = paseo;
+    const owned = normalizeWarmTargets(latest.current);
+    entryTargets = owned;
     return () => {
-      if (entryApi === paseo) entryApi = null;
+      if (entryTargets === owned) entryTargets = [];
     };
-  }, [paseo]);
+  }, [targetKey]);
   // An entry that goes while the pointer is on it lets the hold run out.
   useEffect(() => end, [end]);
   return useMemo(
@@ -124,5 +144,5 @@ export function useBoardIntent(paseo: PaseoApi): IntentProps {
 /** Tests only. */
 export function resetBoardPrefetch(): void {
   releaseTasksHolds();
-  entryApi = null;
+  entryTargets = [];
 }

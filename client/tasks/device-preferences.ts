@@ -2,7 +2,7 @@ import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { NativeModules, Platform, TurboModuleRegistry } from "react-native";
 import type { TasksSettings } from "../../shared/tasks-settings";
 import { readDevicePreference, writeDevicePreference } from "../web";
-import { createDeviceTasksStore, DEFAULT_CARD_TITLE_LINES, deviceBoardPreferences, type DevicePreferenceStorage, type DeviceTasksStore } from "./device-store";
+import { createDeviceTasksStore, DEFAULT_CARD_TITLE_LINES, DEFAULT_HOST_SCOPE, deviceBoardPreferences, type DevicePreferenceStorage, type DeviceTasksStore } from "./device-store";
 
 const STORAGE_KEY = "paseo/better-chat/tasks/device-board/v1";
 const RUNTIME_KEY = "__betterPaseoDeviceTasksV3";
@@ -49,5 +49,12 @@ export function useDeviceTasksPreferences(settings: TasksSettings | null) {
       },
     };
   }, [settings, state.values]);
-  return { ...state, settings: values, titleLines: state.values?.titleLines ?? DEFAULT_CARD_TITLE_LINES, update: store.update, restore: store.restore };
+  return {
+    ...state,
+    settings: values,
+    titleLines: state.values?.titleLines ?? DEFAULT_CARD_TITLE_LINES,
+    hostScope: state.values?.hostScope ?? DEFAULT_HOST_SCOPE,
+    update: store.update,
+    restore: store.restore,
+  };
 }

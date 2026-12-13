@@ -9,7 +9,10 @@ import { openPointLayer } from "../../web";
 import { getEnhancerPreferences } from "../../preferences";
 import { copiedToast, toolbarLabel } from "../../i18n/toolbar-strings";
 import { COPY_FAILED_MESSAGE } from "../../ui/copy-controller";
+import type { PaseoApi } from "@getpaseo/client";
 import type { TaskCard } from "../model";
+import { rawAgentId } from "../host-id";
+import { useHostRpc } from "../host-rpc";
 import type { CardFilterKind, CardFilterState } from "../board/filter-options";
 import { cardStrings } from "./strings";
 import { TaskRenameDialog } from "./rename-dialog";
@@ -35,6 +38,8 @@ export interface CardMenuActions {
   copy(text: string, label: string): void;
   /** The board's Filter rows: which apply to this card and are on, and choosing one. */
   filters?: { state: CardFilterState; select(by: CardFilterKind): void };
+  /** Multi-host: filter the board to this card's host. */
+  filterHost?: { checked: boolean; onSelect(): void };
   /** Present only while the card can be stopped. */
   stop?(withChildren: boolean): void;
   /** A parent's running and waiting subtasks: Stop gets "only this / with subtasks". */
@@ -64,7 +69,7 @@ export function cardMenuSections(card: TaskCard, strings: ReturnType<typeof card
   const location = card.location;
   const copies: [key: string, label: string, toast: string, icon: string, shortcut: string, text: string | null][] = [
     // A provider subagent's id is its tool call's, not a session's.
-    ["copy-id", strings.copySessionId, "Copy session ID", "Hash", "I", card.subagent ? null : card.id],
+    ["copy-id", strings.copySessionId, "Copy session ID", "Hash", "I", card.subagent ? null : rawAgentId(card)],
     ["copy-title", strings.copyTitle, "Copy title", "Type", "C", card.title.trim() || null],
     ["copy-workspace", strings.copyWorkspace, "Copy workspace name", "Folder", "W", location.workspaceTitle ?? location.workspaceName],
     ["copy-project", strings.copyProject, "Copy project name", "Box", "P", location.projectName],
@@ -77,12 +82,25 @@ export function cardMenuSections(card: TaskCard, strings: ReturnType<typeof card
     ["project", strings.filterProject, "Box", "P", location.projectName],
     ["workspace", strings.filterWorkspace, "Folder", "W", location.workspaceTitle ?? location.workspaceName ?? location.branch],
   ];
-  const filterItems = filters
-    ? filterRows.flatMap(([by, label, icon, shortcut, detail]) => {
-        const on = filters.state[by];
-        return on === null ? [] : [{ key: `filter-${by}`, label, icon, shortcut, detail: detail ?? undefined, checked: on, onSelect: () => filters.select(by) }];
-      })
-    : [];
+  const filterItems = [
+    ...(actions.filterHost && card.hostLabel
+      ? [{
+          key: "filter-host",
+          label: strings.filterHost,
+          icon: "Server",
+          shortcut: "H",
+          detail: card.hostLabel,
+          checked: actions.filterHost.checked,
+          onSelect: actions.filterHost.onSelect,
+        }]
+      : []),
+    ...(filters
+      ? filterRows.flatMap(([by, label, icon, shortcut, detail]) => {
+          const on = filters.state[by];
+          return on === null ? [] : [{ key: `filter-${by}`, label, icon, shortcut, detail: detail ?? undefined, checked: on, onSelect: () => filters.select(by) }];
+        })
+      : []),
+  ];
   const sections: MenuSection[] = [
     {
       key: "open",
@@ -179,21 +197,32 @@ export function CardContextMenu(props: {
   strings: ReturnType<typeof cardStrings>;
   actions: Omit<CardMenuActions, "copy">;
   theme: PluginTheme;
+  primaryHostId?: string;
+  paseo?: PaseoApi | null;
   onClose(): void;
 }) {
   const { point } = props;
   const copy = useMenuCopy();
   const [editing, setEditing] = useState(false);
-  const sections = cardMenuSections(props.card, props.strings, { ...props.actions, copy, rename: () => setEditing(true), iconColor: props.actions.iconColor ?? props.theme.colors.foregroundMuted });
+  const hostRpc = useHostRpc(props.card.hostId);
+  const isRemote = Boolean(props.card.hostId && props.primaryHostId && props.card.hostId !== props.primaryHostId);
+  const canRpc = !isRemote || hostRpc !== null;
+  const effectiveActions = canRpc ? props.actions : { ...props.actions, autoTitle: undefined };
+  const sections = cardMenuSections(props.card, props.strings, {
+    ...effectiveActions,
+    copy,
+    rename: canRpc ? () => setEditing(true) : undefined,
+    iconColor: props.actions.iconColor ?? props.theme.colors.foregroundMuted,
+  });
   const scale = useTasksFontScale();
   const window = useWindowDimensions();
   const anchorRef = useRef<View>(null);
   useLayoutEffect(() => Platform.OS === "web" && point && !editing ? openPointLayer(anchorRef.current, point, props.onClose) : undefined, [point?.x, point?.y, editing, props.onClose]);
   if (editing) {
-    return <TaskRenameDialog agentId={props.card.id} title={props.card.title} strings={props.strings} theme={props.theme} onClose={props.onClose}
+    return <TaskRenameDialog agentId={rawAgentId(props.card)} hostId={props.card.hostId} primaryHostId={props.primaryHostId} paseo={props.paseo} title={props.card.title} strings={props.strings} theme={props.theme} onClose={props.onClose}
       blockedReason={taskOperationIssue(props.card, "rename") ? taskIssueText(taskOperationIssue(props.card, "rename")!, props.strings === cardStrings("en") ? "en" : "zh") : undefined}
       autoTitleBlockedReason={taskOperationIssue(props.card, "autoTitle") ? taskIssueText(taskOperationIssue(props.card, "autoTitle")!, props.strings === cardStrings("en") ? "en" : "zh") : undefined}
-      canAutoTitle={Boolean(props.actions.autoTitle)} autoTitlePending={props.actions.autoTitlePending} />;
+      canAutoTitle={Boolean(effectiveActions.autoTitle)} autoTitlePending={props.actions.autoTitlePending} />;
   }
   if (point && Platform.OS !== "web") return <CardMenuPopover point={point} sections={sections} theme={props.theme} closeLabel={toolbarLabel("Close menu", props.strings === cardStrings("en") ? "en" : "zh")} onClose={props.onClose} />;
   if (!point) {

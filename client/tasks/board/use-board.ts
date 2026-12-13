@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
-import type { PluginScreenProps } from "@getpaseo/plugin/client";
+import type { PluginHostSummary, PluginScreenProps } from "@getpaseo/plugin/client";
 import { usePaseo, useSettings } from "@getpaseo/plugin/client";
 import { useTitleUpdateControl } from "../actions/title-update";
 import { TITLE_GENERATION_SETTINGS } from "../../../shared/title-generation";
@@ -8,7 +8,9 @@ import type { PaseoApi } from "@getpaseo/client";
 import { DEFAULT_TASKS_SETTINGS, TASKS_SETTINGS, effectiveCard, type CardSettings, type LaneWidth, type TasksSettings } from "../../../shared/tasks-settings";
 import { permissionButtons, respondToPermission, useArchiveControl, useReadControl, useStopControl, useUnarchiveControl, useUnreadControl, type ArchiveControl, type PermissionButton, type ReadControl, type StopControl, type UnarchiveControl, type UnreadControl } from "../actions";
 import type { CardCallbacks, TaskClock } from "../cards";
-import { filterLanes, setTasksArchivedLane, useTasks, type TasksHandle } from "../data";
+import { filterLanes, setTasksArchivedLane, type TasksHandle } from "../data";
+import { borrowPaseoClient, useConfiguredHosts, useMultiHostTasks, type HostBoardStatus } from "../data/multi-host";
+import { cardHostId, normalizeHosts, rawAgentId, resolveHostScope, sameHostScope } from "../host-id";
 import { useSearchFirstPrompts, retrySearchPrompt, type SearchCoverageControl } from "../data/search-first-prompts";
 import { useSearchConversations } from "../data/search-conversations";
 import { useTasksLanguage, type TasksLanguage } from "../i18n";
@@ -46,6 +48,13 @@ import { questionAnswerPending } from "../actions";
 export interface BoardController {
   /** The host the board shows; the cards key project icon colours by it, as Paseo's sidebar does. */
   hostId: string;
+  hosts: readonly PluginHostSummary[];
+  hostScope: "all" | string[];
+  selectedHostIds: readonly string[];
+  setHostScope(next: "all" | string[]): void;
+  showHostBadge: boolean;
+  hostStates: readonly HostBoardStatus[];
+  paseoFor(hostId?: string): PaseoApi | null;
   language: TasksLanguage;
   strings: BoardStrings;
   settings: TasksSettings;
@@ -255,15 +264,26 @@ export function useBoard(
   const settings = device.settings ?? sharedSettings;
   const { laneWidth, showArchived, showEmptyGroups } = settings.board;
   const updateDevice = device.update;
-
   // Opened with params (a deep link, the sidebar, the Command Center): those;
   // else what this board showed last in this session.
   const [storedParams, setParamsState] = useState<BoardParams>(() =>
     restoreBoardRoute(hostId, props.params),
   );
   const routeKey = JSON.stringify(encodeBoardParams(decodeBoardParams(props.params)));
+  const prevRouteKeyRef = useRef(routeKey);
   useEffect(() => {
-    if (routeKey === "{}") return;
+    const prevRouteKey = prevRouteKeyRef.current;
+    prevRouteKeyRef.current = routeKey;
+    if (routeKey === "{}") {
+      if (prevRouteKey !== "{}") {
+        setParamsState((current) => {
+          if (!current.hosts) return current;
+          const { hosts: _hosts, ...rest } = current;
+          return rest;
+        });
+      }
+      return;
+    }
     const route = JSON.parse(routeKey) as Record<string, string>;
     const next = restoreBoardRoute(hostId, route);
     // An explicit legacy deep link is a local choice, never a daemon settings write.
@@ -271,7 +291,41 @@ export function useBoard(
     if (hideSubtasks !== null && device.ready) void updateDevice({ hideSubtasks }).catch((error: unknown) => latest.current.toast.error(errorText(error)));
     setParamsState((current) => (JSON.stringify(encodeBoardParams(current)) === routeKey ? current : next));
   }, [hostId, routeKey, device.ready, updateDevice]);
-  useEffect(() => rememberBoardParams(hostId, { ...storedParams, hideSubtasks: null }), [hostId, storedParams]);
+  useEffect(() => {
+    const { hosts: _hosts, ...remembered } = storedParams;
+    rememberBoardParams(hostId, { ...remembered, hideSubtasks: null });
+  }, [hostId, storedParams]);
+
+  const configuredHosts = useConfiguredHosts();
+  const hosts = useMemo(() => normalizeHosts(props.host, configuredHosts), [props.host.id, props.host.label, configuredHosts]);
+  const validRouteHosts = useMemo(() => {
+    if (!storedParams.hosts?.length) return null;
+    const configuredIds = new Set(hosts.map((host) => host.serverId));
+    const valid = storedParams.hosts.filter((id) => configuredIds.has(id));
+    return valid.length > 0 ? valid : null;
+  }, [storedParams.hosts, hosts]);
+  const resolvedHostScope = useMemo(
+    () => resolveHostScope(validRouteHosts ?? device.hostScope, hosts),
+    [validRouteHosts, device.hostScope, hosts],
+  );
+  const hostScope = resolvedHostScope.scope;
+  const selectedHostIds = resolvedHostScope.selectedIds;
+  useEffect(() => {
+    if (!device.ready || device.hostScope === "all" || validRouteHosts !== null) return;
+    if (!sameHostScope(device.hostScope, resolvedHostScope.scope)) {
+      void updateDevice({ hostScope: resolvedHostScope.scope }).catch(() => {});
+    }
+  }, [device.ready, device.hostScope, resolvedHostScope.scope, validRouteHosts, updateDevice]);
+  const showHostBadge = hosts.length > 1 && (selectedHostIds.length > 1 || (selectedHostIds.length === 1 && selectedHostIds[0] !== hostId));
+  const setHostScope = useCallback((next: "all" | string[]) => {
+    const normalized = resolveHostScope(next, hosts).scope;
+    setParamsState((current) => {
+      if (!current.hosts) return current;
+      const { hosts: _hosts, ...rest } = current;
+      return rest;
+    });
+    void updateDevice({ hostScope: normalized }).catch((error: unknown) => latest.current.toast.error(errorText(error)));
+  }, [hosts, updateDevice]);
   const params = useMemo(() => ({ ...storedParams, hideSubtasks: settings.board.hideSubtasks }), [storedParams, settings.board.hideSubtasks]);
   const paramsRef = useRef(params);
   paramsRef.current = params;
@@ -308,12 +362,46 @@ export function useBoard(
   // Closed, the board's data stays warm a while, so a quick reopen sends nothing.
   // After a reconnect the last cards stand in until the store is ready.
   const visible = useBoardVisible(rootRef, compact);
-  const availability = useTaskAvailability(useCarriedTasks(hostId, options, useTasks(paseo, options, lingerBoard)), visible, hostId);
+  const multiHost = hosts.length > 1;
+  const lingerPerHost = useCallback((api: PaseoApi) => {
+    lingerBoard(api, multiHost ? hosts.find((h) => multiHostTasksRef.current?.apiFor(h.serverId) === api)?.serverId : undefined);
+  }, [multiHost, hosts]);
+  const multiHostTasksRef = useRef<ReturnType<typeof useMultiHostTasks> | null>(null);
+  const multiHostTasks = useMultiHostTasks({
+    hosts,
+    selectedHostIds: hostScope,
+    primaryHostId: hostId,
+    primaryPaseo: paseo,
+    getClient: borrowPaseoClient,
+    options,
+    beforeRelease: lingerPerHost,
+    visible,
+    probeExcluded: multiHost,
+  });
+  multiHostTasksRef.current = multiHostTasks;
+  const carriedTasks = useCarriedTasks(hostId, options, multiHostTasks);
+  const availability = useTaskAvailability(carriedTasks, visible, hostId);
   const tasks = availability.tasks;
+  const hostStates = multiHostTasks.hostStates;
+  const paseoFor = multiHostTasks.apiFor;
   const searchHistoryLoading = useSearchHistory(tasks, filters.query, visible, searchCancelled);
+  const shownHostErrors = useRef(new Map<string, string>());
   useEffect(() => {
-    if (tasks.error) toast.error(tasks.error);
-  }, [tasks.error]);
+    if (!multiHost) {
+      if (tasks.error) toast.error(tasks.error);
+      return;
+    }
+    const activeSet = new Set(selectedHostIds);
+    hostStates.forEach((state) => {
+      if (!activeSet.has(state.serverId) || !state.error) {
+        shownHostErrors.current.delete(state.serverId);
+        return;
+      }
+      if (shownHostErrors.current.get(state.serverId) === state.error) return;
+      shownHostErrors.current.set(state.serverId, state.error);
+      toast.error(`${state.label}: ${state.error}`);
+    });
+  }, [multiHost, tasks.error, hostStates, selectedHostIds]);
   // A save reads the whole record back as new objects: the fields keep their identity while they hold, so a switch on the board re-renders no card.
   const cardFields = effectiveCard(settings, compact);
   const titleLines = device.values?.titleLines ?? DEFAULT_CARD_TITLE_LINES;
@@ -351,20 +439,24 @@ export function useBoard(
     const card = byIdRef.current.get(agentId);
     return card !== undefined && (turnRunning(card) || card.lane === "needs_input");
   }, []);
-  const stop = useStopControl({ cardById: (id) => byIdRef.current.get(id), isActive, toast });
+  const activeOnlineHostIds = useMemo(
+    () => hosts.filter((h) => h.status === "online" && (hostScope === "all" || selectedHostIds.includes(h.serverId))).map((h) => h.serverId),
+    [hosts, hostScope, selectedHostIds],
+  );
+  const stop = useStopControl({ cardById: (id) => byIdRef.current.get(id), isActive, toast, primaryHostId: hostId, hostIds: activeOnlineHostIds });
   const isReadable = useCallback((agentId: string) => byIdRef.current.get(agentId)?.readable === true, []);
   const afterMarks = useCallback(() => {
     latest.current.tasks.refreshReads();
     latest.current.tasks.refreshUnreads();
   }, []);
-  const read = useReadControl({ isReadable, onRead: afterMarks, toast });
-  const unread = useUnreadControl({ onUnread: afterMarks, toast });
+  const read = useReadControl({ isReadable, onRead: afterMarks, toast, primaryHostId: hostId, hostIds: activeOnlineHostIds });
+  const unread = useUnreadControl({ onUnread: afterMarks, toast, primaryHostId: hostId });
   const reconcileRead = read.reconcile;
   // Unarchive runs through the same CLI as Stop.
   const verifyUnarchive = useCallback((agentId: string) => latest.current.tasks.refreshParent(agentId), []);
-  const unarchive = useUnarchiveControl({ available: stop.available, verify: verifyUnarchive, toast });
-  const archive = useArchiveControl({ paseo, toast });
-  const titleUpdates = useTitleUpdateControl(paseo);
+  const unarchive = useUnarchiveControl({ available: stop.available, verify: verifyUnarchive, toast, primaryHostId: hostId });
+  const archive = useArchiveControl({ paseo, apiFor: paseoFor, primaryHostId: hostId, toast });
+  const titleUpdates = useTitleUpdateControl(paseo, "apply", hostId, hostId);
   // Follow automatic titles while their source tasks are running.
   const titleSettings = useSettings(TITLE_GENERATION_SETTINGS);
   const automaticTitles = titleSettings.status === "ready" && titleSettings.values.afterFirstReply;
@@ -375,14 +467,20 @@ export function useBoard(
     for (const [id, card] of tasks.byId) if (turnRunning(card)) running.add(id);
     if (turnsRunning.current) {
       for (const id of running) {
-        if (!turnsRunning.current.has(id) && automaticTitles) titleUpdates.attach(id);
+        if (!turnsRunning.current.has(id) && automaticTitles) titleUpdates?.attach(id);
       }
       // Filtered subscriptions can remove a card before its next snapshot arrives.
       for (const id of turnsRunning.current) if (!tasks.byId.has(id)) running.add(id);
     }
     turnsRunning.current = running;
   }, [tasks.byId, tasks.ready, automaticTitles, titleUpdates]);
-  const revealingTitles = useSyncExternalStore(titleUpdates.subscribe, titleUpdates.revealing, titleUpdates.revealing);
+  const emptyRevealing = useMemo<ReadonlySet<string>>(() => new Set(), []);
+  const noSubscribe = useCallback(() => () => {}, []);
+  const revealingTitles = useSyncExternalStore(
+    titleUpdates?.subscribe ?? noSubscribe,
+    titleUpdates?.revealing ?? (() => emptyRevealing),
+    titleUpdates?.revealing ?? (() => emptyRevealing),
+  );
   const previousTitleLanes = useRef(tasks.lanes);
   const titleLanes = useMemo(() => holdRevealingTitles(previousTitleLanes.current, tasks.lanes, revealingTitles), [tasks.lanes, revealingTitles]);
   previousTitleLanes.current = titleLanes;
@@ -391,7 +489,7 @@ export function useBoard(
   // Provider subagents stay within their parent's card.
   const unfiltered = useMemo(() => withStopReasons(titleLanes, stoppedIds, strings.stoppedManually), [titleLanes, stoppedIds, strings.stoppedManually]);
   const [fullConversationSearch, setFullConversationSearchState] = useState(false);
-  const firstPrompts = useSearchFirstPrompts(paseo, unfiltered, filters.query, !searchCancelled && !fullConversationSearch);
+  const firstPrompts = useSearchFirstPrompts(paseo, unfiltered, filters.query, !searchCancelled && !fullConversationSearch, paseoFor);
   const conversations = useSearchConversations(paseo, unfiltered, fullConversationSearch ? filters.query : "", !searchCancelled);
   const search = fullConversationSearch ? conversations : firstPrompts;
   const filtered = useMemo(() => filterLanes(unfiltered, filters, search.messages), [unfiltered, filters, search.messages]);
@@ -443,8 +541,8 @@ export function useBoard(
   }, []);
 
   // Callbacks read the latest values through a ref, so the memoized cards see stable functions.
-  const latest = useRef({ props, paseo, toast, stop, read, unread, unarchive, archive, strings, tasks, lanes, availability, language, fullConversationSearch, search });
-  latest.current = { props, paseo, toast, stop, read, unread, unarchive, archive, strings, tasks, lanes, availability, language, fullConversationSearch, search };
+  const latest = useRef({ props, paseo, paseoFor, hosts, toast, stop, read, unread, unarchive, archive, strings, tasks, lanes, availability, language, fullConversationSearch, search });
+  latest.current = { props, paseo, paseoFor, hosts, toast, stop, read, unread, unarchive, archive, strings, tasks, lanes, availability, language, fullConversationSearch, search };
   const setFullConversationSearch = useCallback((on: boolean) => {
     setFullConversationSearchState(on);
     latest.current.toast.show(latest.current.strings.fullConversationToast(on));
@@ -464,11 +562,14 @@ export function useBoard(
     void updateDevice({ laneWidth: width }).catch(() => latest.current.toast.error(latest.current.strings.laneWidth.saveFailed));
   }, [updateDevice]);
   const setShowArchived = useCallback((on: boolean) => {
-    // `useTasks` follows the setting afterwards and finds the lane already switched.
-    setTasksArchivedLane(latest.current.paseo, on);
+    const apis = latest.current.hosts
+      .filter((h) => h.status === "online")
+      .map((h) => latest.current.paseoFor(h.serverId))
+      .filter((api): api is PaseoApi => api !== null);
+    const targets = apis.length > 0 ? apis : [latest.current.paseo];
+    targets.forEach((api) => setTasksArchivedLane(api, on));
     void updateDevice({ showArchived: on }).catch(() => {
-      // The setting kept its old value, which the switch showed: the lane goes back to it.
-      setTasksArchivedLane(latest.current.paseo, !on);
+      targets.forEach((api) => setTasksArchivedLane(api, !on));
       latest.current.toast.error(latest.current.strings.archivedLane.saveFailed);
     });
   }, [updateDevice]);
@@ -495,7 +596,12 @@ export function useBoard(
       latest.current.toast.show(latest.current.strings.archivedLane.cannotOpen);
       return;
     }
-    latest.current.props.navigation?.openAgent({ agentId });
+    const rawId = card ? rawAgentId(card) : rawAgentId({ id: agentId });
+    const serverId = card ? cardHostId(card) : cardHostId({ id: agentId });
+    latest.current.props.navigation?.openAgent({
+      agentId: rawId,
+      ...(serverId ? { serverId } : {}),
+    });
   }, []);
   const requestProjectIcon = useCallback((projectId: string) => latest.current.tasks.requestProjectIcon(projectId), []);
   const buttonsFor = useCallback((card: TaskCard) => buttonsIn(card, language), [language]);
@@ -509,13 +615,18 @@ export function useBoard(
     if (latest.current.paseo !== current.paseo || !updated || questionRequestKey(updated) !== state.key) {
       throw new Error(current.language === "zh" ? "问题已变更或关闭，请重新查看。" : "The question changed or closed. Please view it again.");
     }
+    const targetPaseo = updated.hostId ? latest.current.paseoFor(updated.hostId) : current.paseo;
+    if (!targetPaseo) {
+      throw new Error(current.language === "zh" ? "该主机当前不可用。" : "The host for this task is currently unavailable.");
+    }
+    const rawId = rawAgentId(updated);
     const questions = state.permission.questions;
     if (!questionFormSupported(questions, updated.provider, state.permission.name)) throw new Error("This question cannot be represented by the host form protocol.");
     if (!questionDraftSupported(questions!, state.draft, updated.provider, state.permission.name)) throw new Error(current.language === "zh" ? "Codex 同步多选的自定义回答不能包含逗号：宿主会将其拆分。" : "Custom answers to Codex synchronous multi-select questions cannot contain commas: the host splits them.");
     const answers = questionAnswers(questions!, state.draft);
     if (!answers) throw new Error(current.language === "zh" ? "请完成所有问题。" : "Please answer every question.");
-    if (questionAnswerPending(current.paseo, state.agentId, state.permission.requestId)) throw new Error(current.language === "zh" ? "此问题正在提交回答。" : "An answer to this question is already being submitted.");
-    await respondToPermission(current.paseo, state.agentId, { key: "form", label: "", variant: "secondary", kind: "respond", action: { behavior: "allow", id: null }, answers }, state.permission.requestId);
+    if (questionAnswerPending(targetPaseo, rawId, state.permission.requestId)) throw new Error(current.language === "zh" ? "此问题正在提交回答。" : "An answer to this question is already being submitted.");
+    await respondToPermission(targetPaseo, rawId, { key: "form", label: "", variant: "secondary", kind: "respond", action: { behavior: "allow", id: null }, answers }, state.permission.requestId);
   }, []);
   const stopAvailable = stop.available;
   const readAvailable = read.available;
@@ -528,7 +639,7 @@ export function useBoard(
           void conversations.status.retryCard(card);
           return;
         }
-        void retrySearchPrompt(latest.current.paseo, card, cardById);
+        void retrySearchPrompt(latest.current.paseo, card, cardById, undefined, () => true, latest.current.paseoFor);
       },
       onOpen: hasNavigation ? open : undefined,
       onReveal: (agentId, parentId) => {
@@ -562,7 +673,16 @@ export function useBoard(
         const requestId = card.permission?.requestId;
         if (!requestId) return;
         write(card.id, "permission", () => {
-          void respondToPermission(latest.current.paseo, card.id, button, requestId).catch((error: unknown) =>
+          const targetPaseo = card.hostId ? latest.current.paseoFor(card.hostId) : latest.current.paseo;
+          if (!targetPaseo) {
+            latest.current.toast.error(
+              latest.current.strings.answerFailed(
+                latest.current.language === "zh" ? "该主机当前不可用。" : "The host for this task is currently unavailable.",
+              ),
+            );
+            return;
+          }
+          void respondToPermission(targetPaseo, rawAgentId(card), button, requestId).catch((error: unknown) =>
             latest.current.toast.error(latest.current.strings.answerFailed(errorText(error))),
           );
         });
@@ -580,6 +700,13 @@ export function useBoard(
 
   const board = {
     hostId,
+    hosts,
+    hostScope,
+    selectedHostIds,
+    setHostScope,
+    showHostBadge,
+    hostStates,
+    paseoFor,
     language,
     strings,
     settings,

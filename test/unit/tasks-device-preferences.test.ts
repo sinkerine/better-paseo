@@ -142,4 +142,22 @@ describe("device Tasks preferences", () => {
     expect(storage.write).toHaveBeenCalledTimes(1);
   });
 
+  it("defaults hostScope to 'all', persists string[] selections, and rejects invalid hostScope values", async () => {
+    const storage = disk();
+    const store = createDeviceTasksStore(storage);
+    store.load(defaults);
+    expect((store.snapshot().values as Record<string, unknown>)?.hostScope).toBe("all");
+    await store.update({ hostScope: ["host-b", "host-c"] } as Partial<typeof defaults>);
+    expect((store.snapshot().values as Record<string, unknown>)?.hostScope).toEqual(["host-b", "host-c"]);
+    const restarted = createDeviceTasksStore(storage);
+    restarted.load(defaults);
+    expect((restarted.snapshot().values as Record<string, unknown>)?.hostScope).toEqual(["host-b", "host-c"]);
+
+    for (const invalid of ["host-a", 123, [], [""], [123]]) {
+      const bad = createDeviceTasksStore(disk(JSON.stringify({ ...defaults, hostScope: invalid })));
+      bad.load(defaults);
+      expect(bad.snapshot().ready).toBe(false);
+      expect(bad.snapshot().error).toBeTruthy();
+    }
+  });
 });
