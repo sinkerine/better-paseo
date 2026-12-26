@@ -1,5 +1,6 @@
 import { Platform } from "react-native";
 import { detailsApi } from "./details-store";
+import { KEY_OWNER } from "../ui/key-owner";
 
 export interface DetailsPagerKeys {
   prev(): void;
@@ -14,6 +15,7 @@ export interface DetailsKeyboardActions {
   toggleRender?(): void;
   toggleFullscreen?(): void;
   copyPrimary?(): void;
+  changeFontSize?(change: -1 | 0 | 1): void;
 }
 
 type ActivePane = (event?: KeyboardEvent) => boolean;
@@ -48,19 +50,25 @@ export function hasActiveDetailsKeyboard(event?: KeyboardEvent): boolean {
  * keeps this binding scoped to its shell; `isActivePane` must include both
  * lease ownership and visibility so retained duplicate panes cannot react.
  */
-export function bindDetailsKeys(agentId: string, isActivePane: ActivePane): () => void {
+export function bindDetailsKeys(agentId: string, isActivePane: ActivePane, sidebarOwner?: Element | null): () => void {
   if (Platform.OS !== "web" || typeof document === "undefined") return () => {};
   const doc = document;
   const onKey = (event: KeyboardEvent) => {
     if (!isActivePane(event) || event.defaultPrevented || event.isComposing) return;
+    // Focus in a surface that owns its keys (the Tasks board in another pane): R, W, F, ] and Esc are its.
+    const target = eventElement(event.target);
+    const owner = target?.closest?.(KEY_OWNER);
+    const sidebarBack = sidebarOwner && (event.key === "Escape" || event.key === "Backspace");
+    if (owner && (!sidebarBack || owner !== sidebarOwner)) return;
+    if (sidebarBack && (event.repeat || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || isEditable(target))) return;
 
-    if (event.key === "Escape") {
+    if (event.key === "Escape" || sidebarBack) {
       consume(event);
-      detailsApi.close(agentId);
+      // A view a link inside the panel opened returns to the one it opened over.
+      if (!detailsApi.back(agentId)) detailsApi.close(agentId);
       return;
     }
 
-    const target = eventElement(event.target);
     const editable = isEditable(target);
     const modified = event.altKey || event.ctrlKey || event.metaKey;
 
@@ -87,7 +95,13 @@ export function bindDetailsKeys(agentId: string, isActivePane: ActivePane): () =
     }
 
     const key = event.key.toLowerCase();
-    if (event.key === "[") {
+    if (event.key === "+" || event.key === "-" || event.key === "0") {
+      const changeFontSize = actions.get(agentId)?.changeFontSize;
+      if (changeFontSize) {
+        consume(event);
+        changeFontSize(event.key === "+" ? 1 : event.key === "-" ? -1 : 0);
+      }
+    } else if (event.key === "[") {
       const previous = pagers.get(agentId)?.prev;
       if (previous) {
         consume(event);

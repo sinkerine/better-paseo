@@ -1,6 +1,7 @@
 import type { PluginScreenParams } from "@getpaseo/plugin/client";
 import { DONE_WINDOWS, type DoneWindow } from "../../../shared/tasks-settings";
-import { LANE_ORDER, type BoardFilters, type LaneId } from "../model";
+import { labelKey, normalizeLabelName } from "../label-colors";
+import { LANE_ORDER, type BoardFilters, type HostScope, type LaneId } from "../model";
 import { carriedSession, carrySession, forgetCarried } from "./carry";
 import { decodeSort, encodeSort, type BoardSort } from "./sort";
 
@@ -17,12 +18,12 @@ export interface BoardParams {
   workspaceIds: string[];
   providers: string[];
   labels: string[];
+  /** The host filter's picks, by Paseo server id (the board's own included); none shows every host. */
+  hosts: string[];
   hideSubtasks: boolean | null;
   doneWindow: DoneWindow | null;
   /** One order for every lane; null keeps each lane's own (the spec's). Not a filter: clearing filters keeps it. */
   sort: BoardSort | null;
-  /** Transient host-scope override from route params; absent/null follows the device preference. */
-  hosts?: string[] | null;
 }
 
 export const EMPTY_PARAMS: BoardParams = {
@@ -30,6 +31,7 @@ export const EMPTY_PARAMS: BoardParams = {
   workspaceIds: [],
   providers: [],
   labels: [],
+  hosts: [],
   hideSubtasks: null,
   doneWindow: null,
   sort: null,
@@ -42,7 +44,7 @@ export interface BoardDefaults {
 }
 
 // Short keys: params ride in the screen's URL.
-const KEY = { query: "q", workspaceIds: "ws", providers: "agent", labels: "label", hideSubtasks: "sub", doneWindow: "win", sort: "sort", hosts: "hosts" } as const;
+const KEY = { query: "q", workspaceIds: "ws", providers: "agent", labels: "label", hosts: "host", hideSubtasks: "sub", doneWindow: "win", sort: "sort" } as const;
 
 /** A list as one param: each item URI-encoded, so ids and label names may hold commas. */
 function encodeList(values: readonly string[]): string {
@@ -64,19 +66,34 @@ function decodeList(value: string | undefined): string[] {
   return out;
 }
 
+/** Canonicalize label picks: normalize whitespace, drop blanks, and keep one entry per daemon key. */
+export function canonicalizeLabels(values: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    const name = normalizeLabelName(raw);
+    const key = name.toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+  }
+  return out;
+}
+
 /** The params to open the board with; empty and following values are left out. */
 export function encodeBoardParams(params: BoardParams): PluginScreenParams {
   const out: PluginScreenParams = {};
   const query = params.query.trim();
+  const labels = canonicalizeLabels(params.labels);
   if (query) out[KEY.query] = query;
   if (params.workspaceIds.length) out[KEY.workspaceIds] = encodeList(params.workspaceIds);
   if (params.providers.length) out[KEY.providers] = encodeList(params.providers);
-  if (params.labels.length) out[KEY.labels] = encodeList(params.labels);
+  if (labels.length) out[KEY.labels] = encodeList(labels);
+  if (params.hosts.length) out[KEY.hosts] = encodeList(params.hosts);
   if (params.hideSubtasks !== null) out[KEY.hideSubtasks] = params.hideSubtasks ? "1" : "0";
   if (params.doneWindow !== null) out[KEY.doneWindow] = params.doneWindow;
   const sort = encodeSort(params.sort);
   if (sort) out[KEY.sort] = sort;
-  if (params.hosts?.length) out[KEY.hosts] = encodeList(params.hosts);
   return out;
 }
 
@@ -88,16 +105,15 @@ export function decodeBoardParams(params: PluginScreenParams | null | undefined)
   };
   const sub = read(KEY.hideSubtasks);
   const win = read(KEY.doneWindow);
-  const hosts = decodeList(read(KEY.hosts));
   return {
     query: read(KEY.query)?.trim() ?? "",
     workspaceIds: decodeList(read(KEY.workspaceIds)),
     providers: decodeList(read(KEY.providers)),
-    labels: decodeList(read(KEY.labels)),
+    labels: canonicalizeLabels(decodeList(read(KEY.labels))),
+    hosts: decodeList(read(KEY.hosts)),
     hideSubtasks: sub === "1" ? true : sub === "0" ? false : null,
     doneWindow: (DONE_WINDOWS as readonly string[]).includes(win ?? "") ? (win as DoneWindow) : null,
     sort: decodeSort(read(KEY.sort)),
-    ...(hosts.length ? { hosts } : null),
   };
 }
 
@@ -139,7 +155,7 @@ export function resolveBoardParams(params: BoardParams, defaults: BoardDefaults)
       query: params.query,
       workspaceIds: params.workspaceIds,
       providers: params.providers,
-      labels: params.labels,
+      labels: canonicalizeLabels(params.labels),
       hideSubtasks: params.hideSubtasks ?? defaults.hideSubtasks,
     },
     doneWindow: params.doneWindow ?? defaults.doneWindow,
@@ -148,8 +164,8 @@ export function resolveBoardParams(params: BoardParams, defaults: BoardDefaults)
 
 /**
  * The filter badge on the phone More button, the tablet Filters button, and
- * the desktop sheet's Filters button: one per selected workspace, agent and
- * label, and one for a search. The done window and subtask visibility have
+ * the desktop sheet's Filters button: one per selected host, workspace,
+ * agent and label, and one for a search. The done window and subtask visibility have
  * their own controls and do not contribute.
  */
 export function activeFilterCount(params: BoardParams, defaults: BoardDefaults): number {
@@ -158,12 +174,40 @@ export function activeFilterCount(params: BoardParams, defaults: BoardDefaults):
     filters.workspaceIds.length +
     filters.providers.length +
     filters.labels.length +
+    params.hosts.length +
     (filters.query.trim() ? 1 : 0)
   );
 }
 
+/**
+ * The host filter's picks that are configured hosts, in `params.hosts`'
+ * order: a pick whose host was taken off Paseo's configuration drops out, and
+ * both all and none mean no restriction. Empty while the board cannot
+ * show other hosts (`available` false).
+ */
+export function pickedHosts(picks: readonly string[], configured: readonly string[], available: boolean): string[] {
+  if (!available || configured.every((id) => picks.includes(id))) return [];
+  return picks.filter((id) => configured.includes(id));
+}
+
+/** `pickedHosts` as `filterLanes` takes it: null (every host) with no pick. */
+export function hostScope(picked: readonly string[], ownId: string): HostScope | null {
+  return picked.length === 0 ? null : { own: picked.includes(ownId), remote: picked.filter((id) => id !== ownId) };
+}
+
 export function toggleItem(list: readonly string[], item: string): string[] {
   return list.includes(item) ? list.filter((value) => value !== item) : [...list, item];
+}
+
+/** Toggle a label pick by daemon key so a renamed-case pick clears instead of duplicating, and drop blanks/duplicates. */
+export function toggleLabelItem(list: readonly string[], item: string): string[] {
+  const clean = canonicalizeLabels(list);
+  const name = normalizeLabelName(item);
+  const key = name.toLowerCase();
+  if (!key) return clean;
+  return clean.some((value) => labelKey(value) === key)
+    ? clean.filter((value) => labelKey(value) !== key)
+    : [...clean, name];
 }
 
 /**
@@ -181,6 +225,8 @@ interface HostSession {
   /** The phone lane picked by a tab press or a swipe; null until then. */
   lane: LaneId | null;
   collapsed: LaneId[];
+  phoneTabsOffset?: number;
+  phoneLaneOffsets: Partial<Record<LaneId, number>>;
 }
 
 const sessions = new Map<string, HostSession>();
@@ -196,6 +242,7 @@ function reviveSession(raw: unknown): HostSession {
     params: params && !isEmptyParams(params) ? decodeBoardParams(params) : EMPTY_PARAMS,
     lane: isLane(record.lane) ? record.lane : null,
     collapsed: Array.isArray(record.collapsed) ? record.collapsed.filter(isLane) : [],
+    phoneLaneOffsets: {},
   };
 }
 
@@ -221,6 +268,33 @@ export function rememberBoardParams(hostId: string, params: BoardParams): void {
 }
 
 const clearRequests = new Map<string, number>();
+
+// A route can be restored long after a tap. Keep the target in memory and
+// consume it only when the matching route reaches the board on the same host.
+export interface BoardOpenTarget {
+  agentId: string;
+  /** Another host's server id when opening a remote task; absent for the board's own host. */
+  serverId?: string;
+}
+const openRequests = new Map<string, { token: string; target: BoardOpenTarget }>();
+let nextOpenRequest = 0;
+
+export function requestBoardOpen(hostId: string, agentId: string, serverId?: string): string {
+  const token = `${Date.now()}-${++nextOpenRequest}`;
+  openRequests.set(hostId, { token, target: serverId ? { agentId, serverId } : { agentId } });
+  return token;
+}
+
+export function consumeBoardOpen(hostId: string, token: string | undefined): string | undefined {
+  return consumeBoardOpenTarget(hostId, token)?.agentId;
+}
+
+export function consumeBoardOpenTarget(hostId: string, token: string | undefined): BoardOpenTarget | undefined {
+  const request = openRequests.get(hostId);
+  if (!request || request.token !== token) return undefined;
+  openRequests.delete(hostId);
+  return request.target;
+}
 
 /**
  * The sidebar's hidden-task dialog asks the open board to drop its search and
@@ -260,6 +334,22 @@ export function rememberedLane(hostId: string): LaneId | null {
   return session(hostId).lane;
 }
 
+export function rememberPhoneTabsOffset(hostId: string, offset: number): void {
+  session(hostId).phoneTabsOffset = Math.max(0, offset);
+}
+
+export function rememberedPhoneTabsOffset(hostId: string): number | undefined {
+  return session(hostId).phoneTabsOffset;
+}
+
+export function rememberPhoneLaneOffset(hostId: string, lane: LaneId, offset: number): void {
+  session(hostId).phoneLaneOffsets[lane] = Math.max(0, offset);
+}
+
+export function rememberedPhoneLaneOffset(hostId: string, lane: LaneId): number {
+  return session(hostId).phoneLaneOffsets[lane] ?? 0;
+}
+
 export function rememberCollapsed(hostId: string, lanes: LaneId[]): void {
   update(hostId, { collapsed: lanes });
 }
@@ -273,6 +363,7 @@ export function resetBoardSessions(): void {
   sessions.clear();
   paramsListeners.clear();
   clearRequests.clear();
+  openRequests.clear();
   lastHost = null;
   forgetCarried();
 }

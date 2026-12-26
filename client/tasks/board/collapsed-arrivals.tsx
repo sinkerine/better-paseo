@@ -1,19 +1,25 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Animated, Platform, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { TaskText as Text, HOST_FONT as F } from "../typography";
-import { LANE_ORDER, type LaneId, type LaneModel } from "../model";
+import { TaskText as Text, HOST_FONT as F, useTasksFontScale } from "../typography";
+import { LANE_ORDER, searchMessageKey, type LaneId, type LaneModel } from "../model";
 import { useReducedMotion } from "../../ui/use-reduced-motion";
-import { mix } from "../../components/theme-tokens";
-import { MOTION } from "./board-style";
+import { taskTokens } from "../cards/tokens";
+import { withAlpha } from "../../components/theme-tokens";
+import { cubicBezier } from "./board-style";
 import { NEW_WINDOW_MS } from "./new-cards";
 
 const EMPTY: readonly string[] = [];
 const nativeDriver = Platform.OS !== "web";
+const markerEase = cubicBezier(0.2, 0.7, 0.2, 1);
 
 type Lanes = Record<LaneId, LaneModel>;
 
-/** Cards entering a folded lane since it was last opened, scoped to this board. */
+/**
+ * Cards entering a folded lane since it was last opened, scoped to this board.
+ * By `taskKey` (host and id): another host's task the board shows under an id
+ * instead of this one did not move lanes.
+ */
 export function createCollapsedArrivals() {
   let previous: Map<string, LaneId> | null = null;
   let lastScope: unknown;
@@ -23,7 +29,7 @@ export function createCollapsedArrivals() {
     track(lanes: Lanes, collapsed: readonly LaneId[], scope: unknown, ready: boolean, now = Date.now()) {
       if (!ready) return;
       const next = new Map<string, LaneId>();
-      for (const lane of LANE_ORDER) for (const card of lanes[lane].cards) next.set(card.id, lane);
+      for (const lane of LANE_ORDER) for (const card of lanes[lane].cards) next.set(searchMessageKey(card), lane);
       const reset = previous === null || lastScope !== scope;
       let changed = false;
       const updated: Partial<Record<LaneId, readonly string[]>> = {};
@@ -32,9 +38,10 @@ export function createCollapsedArrivals() {
         const ids = new Set(reset || !collapsed.includes(lane) ? EMPTY : before.filter((id) => next.get(id) === lane));
         if (!reset && collapsed.includes(lane)) {
           for (const card of lanes[lane].cards) {
-            const was = previous!.get(card.id);
+            const key = searchMessageKey(card);
+            const was = previous!.get(key);
             const created = Date.parse(card.timing.createdAt);
-            if ((was !== undefined && was !== lane) || (was === undefined && !card.subagent && Number.isFinite(created) && now - created <= NEW_WINDOW_MS)) ids.add(card.id);
+            if ((was !== undefined && was !== lane) || (was === undefined && !card.subagent && Number.isFinite(created) && now - created <= NEW_WINDOW_MS)) ids.add(key);
           }
         }
         const result = [...ids];
@@ -62,30 +69,30 @@ export function useCollapsedArrivals(store: CollapsedArrivals, lane: LaneId): re
   return useSyncExternalStore(store.subscribe, read, read);
 }
 
-/** Static marker remains until the lane is opened; each arrival gives one brief pulse. */
-export function CollapsedArrivalMarker(props: { ids: readonly string[]; hue: string; theme: PluginTheme; lane: LaneId }) {
+/** The marker fades and grows into view, then remains until the lane is opened. */
+export function CollapsedArrivalMarker(props: { ids: readonly string[]; theme: PluginTheme; lane: LaneId }) {
   const reduced = useReducedMotion();
-  const [pulse] = useState(() => new Animated.Value(0));
+  const fontScale = useTasksFontScale();
+  const [scale] = useState(() => new Animated.Value(1));
   const key = props.ids.join("\u0000");
   const previous = useRef<readonly string[]>([]);
   useEffect(() => {
-    const added = props.ids.some((id) => !previous.current.includes(id));
+    const appearing = previous.current.length === 0 && props.ids.length > 0;
     previous.current = props.ids;
-    if (!added || reduced) return;
-    pulse.setValue(0);
-    const animation = Animated.sequence([
-      Animated.timing(pulse, { toValue: 1, duration: 180, easing: MOTION.ease, useNativeDriver: nativeDriver }),
-      Animated.timing(pulse, { toValue: 0, duration: 700, easing: MOTION.ease, useNativeDriver: nativeDriver }),
-    ]);
+    if (reduced || !appearing) { scale.setValue(1); return; }
+    scale.setValue(0);
+    const animation = Animated.timing(scale, { toValue: 1, duration: 300, easing: markerEase, useNativeDriver: nativeDriver });
     animation.start();
     return () => animation.stop();
-  }, [key, reduced, pulse]);
+  }, [key, reduced, scale]);
   if (!props.ids.length) return null;
+  const diameter = Math.round((props.ids.length > 99 ? 32 : props.ids.length > 9 ? 26 : 22) * Math.max(1, fontScale));
+  const tokens = taskTokens(props.theme);
+  const background = props.lane === "needs_input" ? tokens.status.warning : props.lane === "running" ? tokens.status.running : props.lane === "archived" ? tokens.foregroundMuted : tokens.status.success;
   return (
     <View pointerEvents="none" testID={`lane-new-marker-${props.lane}`} style={{ alignItems: "center", justifyContent: "center" }}>
-      <Animated.View style={{ position: "absolute", width: 30, height: 24, borderRadius: 12, borderWidth: 2, borderColor: props.hue, opacity: pulse, transform: [{ scale: pulse.interpolate({ inputRange: [0, 1], outputRange: [1.6, 1] }) }] }} />
-      <Animated.View style={{ transform: [{ scale: pulse.interpolate({ inputRange: [0, 1], outputRange: [1, 1.18] }) }], minWidth: 26, maxWidth: 38, height: 22, paddingHorizontal: 4, borderRadius: 11, alignItems: "center", justifyContent: "center", backgroundColor: mix(props.theme.colors.surface0, props.hue, 0.18), borderWidth: 1, borderColor: props.hue }}>
-        <Text testID={`lane-new-count-${props.lane}`} numberOfLines={1} style={{ color: props.theme.colors.foreground, fontSize: F.sm, fontWeight: "700", fontVariant: ["tabular-nums"] }}>+{props.ids.length > 99 ? "99+" : props.ids.length}</Text>
+      <Animated.View style={{ opacity: scale, transform: [{ scale: scale.interpolate({ inputRange: [0, 1], outputRange: [0.45, 1] }) }], width: diameter, height: diameter, borderRadius: diameter / 2, alignItems: "center", justifyContent: "center", backgroundColor: withAlpha(background, tokens.isDark ? 0.25 : 0.2) }}>
+        <Text testID={`lane-new-count-${props.lane}`} numberOfLines={1} style={{ color: props.theme.colors.foreground, fontSize: F.sm, fontVariant: ["tabular-nums"] }}>+{props.ids.length > 99 ? "99+" : props.ids.length}</Text>
       </Animated.View>
     </View>
   );

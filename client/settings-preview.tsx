@@ -1,11 +1,10 @@
-import React, { useContext, useMemo } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import React, { useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Animated, StyleSheet, Text, View } from "react-native";
 import type { ExtendedThemeTokens } from "./components/theme-tokens";
 import { radiusV2, space } from "./components/theme-tokens";
 import { ToolCallout, ToolPreviewContent } from "./components/tool-callouts";
 import { HostAgentStateContext } from "./components/agent-row-target";
 import { ReasoningCard } from "./components/reasoning-trace";
-import { UserMessage } from "./components/user-message";
 import { MarkdownView } from "./components/markdown/markdown-view";
 import { AssistantFooter } from "./components/turn-footer";
 import { TaskList } from "./components/task-list";
@@ -16,7 +15,8 @@ import { formatPath, pathRootsFor } from "./paths/format-path";
 import { pluginRoot } from "./components/focus-ring";
 import { PathContext, type PathContextValue } from "./ui/path-text";
 import { PreviewPanelSample } from "./ui/hover-preview";
-import type { EnhancerPreferences } from "./preferences";
+import { useReducedMotion } from "./ui/use-reduced-motion";
+import type { EnhancerPreferences, TimelineLevel } from "./preferences";
 import type { TaskListData } from "../shared/contracts";
 import type { SettingsStrings } from "./i18n/settings-page-strings";
 
@@ -24,14 +24,13 @@ import type { SettingsStrings } from "./i18n/settings-page-strings";
  * A made-up turn drawn with the timeline's own components, so a change on the
  * settings page shows on real rows before the reader opens a chat. The rows
  * read the same preference store as the timeline, so they follow every
- * option; only the host's own pieces (its prompt bubble and its markdown,
- * when the plugin's are off) and its gaps between items are imitated here.
+ * option. The preview imitates the host prompt, native Markdown and row gaps.
  *
  * The accent has its own showcase: the plan is mid-way (an accent progress
  * ring and a running dot on the open task) and the reply ends on a link,
  * since a finished turn otherwise shows no accent at all.
  *
- * The Read row's hover preview is drawn open under it, so the panel options
+ * The Edit row's hover preview is drawn open under it, so the panel options
  * show without a hover. The turn is its own plugin root: a preview a row
  * opens on hover spans the turn, as it spans the chat column in a timeline,
  * rather than the whole settings page.
@@ -44,7 +43,6 @@ const PATHS: PathContextValue = {
   cwd: ROOT,
   mode: "relative",
 };
-const AT = new Date("2026-10-13T09:41:00Z");
 const DONE = new Date("2026-10-13T09:42:18Z");
 /** The gap Paseo hangs under every item, and what the compact options leave of it. */
 const HOST_GAP = 16;
@@ -68,7 +66,7 @@ const EDIT = call("preview-edit", "Edit", {
   type: "edit",
   filePath: FILE,
   unifiedDiff:
-    "@@ -114,3 +114,3 @@\n const { path, suffix } = splitSelector(raw);\n-if (!path) return unmatched(raw);\n+if (!path) return unmatched(raw.trim());\n",
+    "@@ -114,4 +114,4 @@\n const { path, suffix } = splitSelector(raw);\n-if (!path) return unmatched(raw);\n+if (!path) return unmatched(raw.trim());\n // A worktree's main repository is shown by its name, so a path outside the worktree still reads as part of the project.\n",
 });
 const FAILED = call(
   "preview-typecheck",
@@ -84,6 +82,7 @@ const FAILED = call(
   },
   "failed",
 );
+
 const TESTS = call("preview-test", "Bash", {
   type: "shell",
   command: "npm test -- format-path",
@@ -133,9 +132,17 @@ function HostReply({ text, tokens }: { text: string; tokens: ExtendedThemeTokens
 }
 
 /** One timeline item with the gap the host leaves under it. */
-function Item({ gap, children }: { gap: number; children: React.ReactNode }) {
-  return <View style={{ marginBottom: gap }}>{children}</View>;
+function Item({ gap, children, highlight, opacity, accent }: { gap: number; children: React.ReactNode; highlight?: "hide" | "show"; opacity?: Animated.Value; accent?: string }) {
+  return <View style={{ marginBottom: gap, overflow: "hidden" }}>{children}
+    {highlight ? <Animated.View testID={`preview-transition-${highlight}`} pointerEvents="none" style={[StyleSheet.absoluteFill, { opacity: highlight === "show" ? opacity : 1 }]}>
+      {highlight === "show" ? <View style={[StyleSheet.absoluteFill, { backgroundColor: accent, opacity: 0.12 }]} /> :
+        <View style={[StyleSheet.absoluteFill, { overflow: "hidden" }]}>{Array.from({ length: 80 }, (_, index) => <View key={index} style={{ position: "absolute", left: index * 18 - 40, top: -100, height: 500, width: 5, transform: [{ rotate: "-45deg" }], backgroundColor: accent, opacity: 0.12 }} />)}</View>}
+    </Animated.View> : null}
+  </View>;
 }
+
+const LEVEL_ORDER: Record<TimelineLevel, number> = { simple: 0, standard: 1, detailed: 2 };
+
 
 export function SettingsPreview({
   tokens,
@@ -148,6 +155,35 @@ export function SettingsPreview({
   compact: boolean;
   t: SettingsStrings;
 }) {
+  const reducedMotion = useReducedMotion();
+  const displayed = useRef(preferences.timelineLevel);
+  const [transition, setTransition] = useState<{ from: TimelineLevel; to: TimelineLevel } | null>(null);
+  const opacity = useRef(new Animated.Value(0)).current;
+  const displayLevel = transition && transition.to === preferences.timelineLevel && LEVEL_ORDER[transition.from] > LEVEL_ORDER[transition.to]
+    ? transition.from : preferences.timelineLevel;
+  useLayoutEffect(() => {
+    const from = displayed.current;
+    const to = preferences.timelineLevel;
+    if (from === to) { setTransition(null); return; }
+    if (reducedMotion) { displayed.current = to; setTransition(null); return; }
+    setTransition({ from, to });
+    let animation: Animated.CompositeAnimation | undefined;
+    if (LEVEL_ORDER[to] > LEVEL_ORDER[from]) {
+      displayed.current = to;
+      opacity.setValue(1);
+      animation = Animated.timing(opacity, { toValue: 0, duration: 650, useNativeDriver: true });
+      animation.start();
+    }
+    const timer = setTimeout(() => { displayed.current = to; setTransition(null); }, 650);
+    return () => { clearTimeout(timer); animation?.stop(); };
+  }, [preferences.timelineLevel, reducedMotion, opacity]);
+  const highlight = (minimum: number): "hide" | "show" | undefined => {
+    if (!transition) return undefined;
+    const before = LEVEL_ORDER[transition.from] >= minimum;
+    const after = LEVEL_ORDER[transition.to] >= minimum;
+    return before === after ? undefined : after ? "show" : "hide";
+  };
+  const question = useMemo(() => classifyTool({ callId: "preview-question", name: "request_user_input", status: "completed", detail: { type: "plain_text", text: "" }, questionData: { questions: [{ question: t.timelinePreviewQuestion, options: [{ label: t.timelinePreviewYes }, { label: t.timelinePreviewNo }] }] } }), [t]);
   const thought = useMemo(() => segmentReasoning(t.previewThought), [t]);
   const paths = useMemo<PathContextValue>(() => ({ ...PATHS, mode: preferences.pathDisplay }), [preferences.pathDisplay]);
   const rowGap = preferences.compactRowSpacing ? COMPACT_GAP : HOST_GAP;
@@ -178,19 +214,9 @@ export function SettingsPreview({
       <PathContext.Provider value={paths}>
         <View {...pluginRoot}>
           <Item gap={HOST_GAP}>
-            {preferences.enhancedUserBubble ? (
-              <UserMessage
-                text={t.previewPrompt}
-                timestamp={AT}
-                tokens={tokens}
-                compact={compact}
-                usage={{ inputTokens: 18_412, cachedInputTokens: 96_300, outputTokens: 1_268 }}
-              />
-            ) : (
-              <HostBubble text={t.previewPrompt} tokens={tokens} />
-            )}
+            <HostBubble text={t.previewPrompt} tokens={tokens} />
           </Item>
-          <Item gap={rowGap}>
+          {LEVEL_ORDER[displayLevel] >= 2 ? <Item gap={rowGap} highlight={highlight(2)} opacity={opacity} accent={tokens.accent}>
             <ReasoningCard
               segmentation={thought}
               streaming={false}
@@ -202,14 +228,18 @@ export function SettingsPreview({
               storeKey="settings-preview:thought"
               copyText={reasoningText(thought)}
             />
-          </Item>
+          </Item> : null}
           <Item gap={replyGap}>{reply(t.previewLead)}</Item>
+          <Item gap={HOST_GAP}><ToolCallout data={question} tokens={tokens} compact={compact} /></Item>
           {/* Paseo's own gap under a plan: the row options do not apply to it. */}
-          <Item gap={HOST_GAP}>
+          {LEVEL_ORDER[displayLevel] >= 1 ? <Item gap={HOST_GAP} highlight={highlight(1)} opacity={opacity} accent={tokens.accent}>
             <TaskList data={plan} tokens={tokens} compact={compact} />
-          </Item>
-          <Item gap={rowGap}>
+          </Item> : null}
+          {LEVEL_ORDER[displayLevel] >= 2 ? <Item gap={rowGap} highlight={highlight(2)} opacity={opacity} accent={tokens.accent}>
             <ToolCallout data={READ} tokens={tokens} compact={compact} />
+          </Item> : null}
+          {LEVEL_ORDER[displayLevel] >= 1 ? <Item gap={rowGap} highlight={highlight(1)} opacity={opacity} accent={tokens.accent}>
+            <ToolCallout data={EDIT} tokens={tokens} compact={compact} />
             {preferences.hoverPreview ? (
               <View style={styles.openPanel}>
                 <Text style={[styles.caption, { color: tokens.foregroundMuted, fontFamily: tokens.fontUi }]}>
@@ -218,20 +248,17 @@ export function SettingsPreview({
                 <OpenPanel tokens={tokens} compact={compact} />
               </View>
             ) : null}
-          </Item>
-          <Item gap={rowGap}>
-            <ToolCallout data={EDIT} tokens={tokens} compact={compact} />
-          </Item>
-          <Item gap={rowGap}>
+          </Item> : null}
+          {LEVEL_ORDER[displayLevel] >= 1 ? <Item gap={rowGap} highlight={highlight(1)} opacity={opacity} accent={tokens.accent}>
             {/* Remounted when the option changes: the start state is read once. */}
             <ToolCallout key={String(failedOpen)} data={FAILED} tokens={tokens} compact={compact} defaultExpanded={failedOpen} />
-          </Item>
-          <Item gap={HOST_GAP}>
+          </Item> : null}
+          {LEVEL_ORDER[displayLevel] >= 2 ? <Item gap={HOST_GAP} highlight={highlight(2)} opacity={opacity} accent={tokens.accent}>
             <ToolCallout data={TESTS} tokens={tokens} compact={compact} />
-          </Item>
+          </Item> : null}
           <View>
             {reply(t.previewReply)}
-            <AssistantFooter text={t.previewReply} at={DONE} tokens={tokens} compact={compact} />
+            {preferences.showReplyFooter ? <AssistantFooter text={t.previewReply} at={DONE} tokens={tokens} compact={compact} /> : null}
           </View>
         </View>
       </PathContext.Provider>
@@ -254,7 +281,7 @@ const styles = StyleSheet.create({
 });
 
 /**
- * The Read row's hover preview, open: the panel options (wrap, line numbers,
+ * The Edit row's hover preview, open: the panel options (wrap, line numbers,
  * shading) apply to it as they change, and its wrap button flips it as a
  * real panel's does. Paths resolve against the turn's own context.
  */
@@ -264,7 +291,7 @@ function OpenPanel({ tokens, compact }: { tokens: ExtendedThemeTokens; compact: 
   return (
     <PreviewPanelSample tokens={tokens}>
       <ToolPreviewContent
-        data={READ}
+        data={EDIT}
         resolvePath={resolvePath}
         tokens={tokens}
         compact={compact}

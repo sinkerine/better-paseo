@@ -3,8 +3,10 @@ import TestRenderer, { act, type ReactTestInstance } from "react-test-renderer";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import "./helpers/quiet-renderer";
 
+const screenActions = { openScreen: vi.fn() };
+
 vi.mock("react-native", () => import("./helpers/rn-mock"));
-vi.mock("@getpaseo/plugin/client/react-native", async () => {
+vi.mock("@getpaseo/plugin/client/ui", async () => {
   const rn = await import("./helpers/rn-mock");
   return {
     ...rn,
@@ -15,6 +17,7 @@ vi.mock("@getpaseo/plugin/client/react-native", async () => {
 });
 // Keep the real lanes, loading UI and data store; unrelated board chrome is outside this regression.
 vi.mock("../../client/tasks/board/filter-bar", async (importOriginal) => ({ ...await importOriginal<object>(), DesktopToolbar: () => null, DesktopFilterBar: () => null }));
+vi.mock("../../client/tasks/board/tablet-toolbar", () => ({ TabletToolbar: () => null }));
 vi.mock("../../client/tasks/board/details-sidebar", () => ({ DetailsSidebar: () => null }));
 vi.mock("../../client/tasks/cards/card-hints", () => ({ BoardTips: () => null, tipProps: () => ({}) }));
 
@@ -51,6 +54,7 @@ function boardFor(tasks: TasksHandle, query: string): BoardController {
     settings: DEFAULT_TASKS_SETTINGS, laneWidth: DEFAULT_TASKS_SETTINGS.board.laneWidth,
     laneOrder: LANE_ORDER, params: { ...EMPTY_PARAMS, query },
     defaults: { hideSubtasks: false, doneWindow: "all" },
+    hosts: { options: [], merged: false },
     tasks, lanes, hidden: Object.fromEntries(LANE_ORDER.map((id) => [id, tasks.lanes[id].cards.length - lanes[id].cards.length])) as Record<LaneId, number>,
     callbacks: { onReveal: noop }, visible: false, highlighted: null,
     cardById: (id: string) => tasks.byId.get(id),
@@ -83,7 +87,7 @@ async function mount(fake: ReturnType<typeof createFakePaseo>, compact: boolean,
     const scrollToTop = React.useRef<(() => void) | null>(null);
     return compact
       ? <LanePager lane={lane} board={board} theme={theme} callbacks={{ onReveal: noop }} listRef={rootRef} scrollToTop={scrollToTop} breathing={new Animated.Value(1)} reduced locked={false} onDrag={noop} onSettle={noop} />
-      : <DesktopBoard screen={{ theme, host: { id: "loading-test", label: "Local" }, layout: { compact: false, platform: "web" }, params: {} }} board={board} rootRef={rootRef} handlers={handlers} />;
+      : <DesktopBoard screen={{ ...screenActions, theme, host: { id: "loading-test", label: "Local" }, layout: { compact: false, platform: "web" }, params: {} }} board={board} rootRef={rootRef} handlers={handlers} />;
   }
   await act(async () => { renderer = TestRenderer.create(<Harness />); });
   if (!compact) layoutDesktop();
@@ -121,7 +125,7 @@ describe("history lane loading", () => {
     const fake = createFakePaseo();
     const original = fake.paseo.agents.list.bind(fake.paseo.agents);
     vi.spyOn(fake.paseo.agents, "list").mockImplementation(async (options) => {
-      if (!options?.filter?.statuses?.includes("idle")) return original(options);
+      if (!options?.subscribe || !options.filter?.statuses?.includes("idle")) return original(options);
       if (failure === "request") throw new Error("History unavailable");
       const result = await original(options);
       return { ...result, subscription: { ...result.subscription!, ready: Promise.reject(new Error("History unavailable")) } };
@@ -149,7 +153,8 @@ describe("history lane loading", () => {
     const fake = createFakePaseo();
     const original = fake.paseo.agents.list.bind(fake.paseo.agents);
     let land!: () => void;
-    vi.spyOn(fake.paseo.agents, "list").mockImplementation((options) => options?.filter?.statuses?.includes("idle")
+    // The done list only: the waiting list (Paseo's status order) is part of the active board.
+    vi.spyOn(fake.paseo.agents, "list").mockImplementation((options) => options?.subscribe && options.filter?.statuses?.includes("idle") && options.sort?.[0]?.key !== "status_priority"
       ? new Promise((resolve) => { land = () => { void original(options).then(resolve); }; })
       : original(options));
     const mounted = await mount(fake, compact, "done", { doneWindow: "all", includeDone: true });
@@ -165,7 +170,9 @@ describe("history lane loading", () => {
     const done = laneList("done", true)[0]!;
     const original = fake.paseo.agents.list.bind(fake.paseo.agents);
     let land!: () => void;
-    vi.spyOn(fake.paseo.agents, "list").mockImplementation((options) => new Promise((resolve) => { land = () => { void original(options).then(resolve); }; }));
+    vi.spyOn(fake.paseo.agents, "list").mockImplementation((options) => options?.subscribe
+      ? new Promise((resolve) => { land = () => { void original(options).then(resolve); }; })
+      : original(options));
     act(() => mounted.updateOptions({ doneWindow: "all", includeDone: true, includeArchived: true }));
     expect(mounted.current.lanes.done.initialLoading).toBe(false);
     expect(mounted.current.lanes.archived.initialLoading).toBe(true);
@@ -183,5 +190,17 @@ describe("history lane loading", () => {
     const next = { ...lanes, done: { ...lanes.done, initialLoading: false } };
     expect(keepSameLanes(lanes, next).done).toBe(next.done);
     expect(keepSameLanes(lanes, next).running).toBe(lanes.running);
+  });
+
+  it("turns the button's spinner ring while the next page loads", () => {
+    const row = (loading: boolean) => <LoadMoreRow shown={20} loading={loading} onPress={() => {}} theme={theme} strings={BOARD_STRINGS.en} />;
+    let tree: TestRenderer.ReactTestRenderer | undefined;
+    act(() => { tree = TestRenderer.create(row(true)); });
+    const spinner = tree!.root.findAll((node) => typeof node.type === "string" && node.props.testID === "tasks-load-more-spinner");
+    expect(spinner).toHaveLength(1);
+    expect(tree!.root.findAll((node) => node.props.name === "LoaderCircle")).toHaveLength(0);
+    act(() => tree!.update(row(false)));
+    expect(tree!.root.findAll((node) => node.props.testID === "tasks-load-more-spinner")).toHaveLength(0);
+    act(() => tree!.unmount());
   });
 });

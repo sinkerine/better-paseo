@@ -1,5 +1,17 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, type PluginSubscriptionContract } from "@getpaseo/plugin";
 import { z } from "zod";
+
+const errorDismissalSchema = z.object({ agentId: z.string(), error: z.string(), dismissedAt: z.number() });
+export const tasksErrorDismissalsRpc = defineRpc({
+  name: "tasks.error-dismissals",
+  input: z.object({}),
+  output: z.object({ entries: z.array(errorDismissalSchema) }),
+});
+export const tasksDismissErrorRpc = defineRpc({
+  name: "tasks.dismiss-error",
+  input: z.object({ agentId: z.string().min(1).max(256), error: z.string().min(1) }),
+  output: errorDismissalSchema,
+});
 
 /**
  * The Tasks board's server RPCs.
@@ -39,6 +51,63 @@ export const tasksStopRpc = defineRpc({
   output: z.object({ results: z.array(tasksStopResultSchema) }),
 });
 
+const providerFailure = z.object({
+  id: z.string().min(1).max(256),
+  updatedAt: z.string().min(1).max(64).refine((value) => Number.isFinite(Date.parse(value)), "Invalid timestamp"),
+});
+
+const subagentRef = providerFailure.extend({ parentAgentId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/) });
+
+/** A provider task has no daemon attention of its own. Only acknowledge this occurrence. */
+export const tasksReadSubagentRpc = defineRpc({
+  name: "tasks.read-subagent",
+  input: subagentRef,
+  output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+});
+
+/** Marks one finished provider subagent occurrence unread: moves its card back to review. */
+export const tasksUnreadSubagentRpc = defineRpc({
+  name: "tasks.unread-subagent",
+  input: subagentRef,
+  output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+});
+
+/** Archives one finished provider subagent occurrence in the plugin's own mark store. */
+export const tasksArchiveSubagentRpc = defineRpc({
+  name: "tasks.archive-subagent",
+  input: subagentRef,
+  output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+});
+
+/** Unarchives a provider subagent occurrence archived through `tasks.archive-subagent`. */
+export const tasksUnarchiveSubagentRpc = defineRpc({
+  name: "tasks.unarchive-subagent",
+  input: subagentRef,
+  output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+});
+
+/** Provider subagent occurrences archived through `tasks.archive-subagent`, with when. */
+export const tasksSubagentArchivesRpc = defineRpc({
+  name: "tasks.subagent-archives",
+  input: z.object({}),
+  output: z.object({ archives: z.array(z.object({ agentId: z.string(), archivedAt: z.string() })) }),
+});
+
+/**
+ * Atomic snapshot of all provider subagent marks (read / unread / archive),
+ * stored in one record so mutually exclusive transitions never split across
+ * RPCs or crash boundaries.
+ */
+export const tasksSubagentMarksRpc = defineRpc({
+  name: "tasks.subagent-marks",
+  input: z.object({}),
+  output: z.object({
+    reads: z.array(z.object({ agentId: z.string(), readAt: z.string() })),
+    unreads: z.array(z.object({ agentId: z.string(), unreadAt: z.string() })),
+    archives: z.array(z.object({ agentId: z.string(), archivedAt: z.string() })),
+  }),
+});
+
 /**
  * Clears the agents' attention, as opening one in Paseo does, and records
  * the read (`tasks.reads`): an unread or failed card leaves the review lane
@@ -48,7 +117,10 @@ export const tasksStopRpc = defineRpc({
  */
 export const tasksReadRpc = defineRpc({
   name: "tasks.read",
-  input: z.object({ agentIds: z.array(z.string().min(1)).min(1).max(50) }),
+  input: z.object({
+    agentIds: z.array(z.string().min(1)).min(1).max(50),
+    failures: z.array(providerFailure).optional(),
+  }).refine(input => !input.failures || input.agentIds.length === 1),
   output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
 });
 
@@ -62,8 +134,8 @@ export const tasksReadRpc = defineRpc({
  */
 export const tasksReadsRpc = defineRpc({
   name: "tasks.reads",
-  input: z.object({}),
-  output: z.object({ reads: z.array(z.object({ agentId: z.string(), readAt: z.string() })) }),
+  input: z.object({ agentOnly: z.boolean().optional() }),
+  output: z.object({ reads: z.array(z.object({ agentId: z.string(), readAt: z.string(), failureKeys: z.array(z.string()).optional() })) }),
 });
 
 /**
@@ -80,13 +152,26 @@ export const tasksUnreadRpc = defineRpc({
 });
 
 /**
+ * The board opened these agents in Paseo: their unread marks go, as Mark read
+ * would drop them, but the daemon is not asked to clear anything (opening the
+ * agent already does). Only the unread marks: a failure the board reads stays
+ * for Mark read. Clearing an agent without a mark is a no-op.
+ */
+export const tasksUnreadClearRpc = defineRpc({
+  name: "tasks.unread-clear",
+  input: z.object({ agentIds: z.array(z.string().min(1)).min(1).max(50) }),
+  output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+});
+
+/**
  * The agents marked unread through `tasks.unread`, with when. Kept like the
  * reads: in a file, until Mark read, the agent's next turn, or archive, 30
- * days at most. A mark older than the latest prompt does not move the card.
+ * days at most, or until the board opens the agent (`tasks.unread-clear`). A
+ * mark older than the latest prompt does not move the card.
  */
 export const tasksUnreadsRpc = defineRpc({
   name: "tasks.unreads",
-  input: z.object({}),
+  input: z.object({ agentOnly: z.boolean().optional() }),
   output: z.object({ unreads: z.array(z.object({ agentId: z.string(), unreadAt: z.string() })) }),
 });
 
@@ -159,6 +244,17 @@ export const tasksParentOriginsRpc = defineRpc({
   output: z.object({ version: z.string(), origins: z.array(parentOriginSchema).nullable() }),
 });
 
+/** Ordinary agent polling only. A failed field keeps its last snapshot on the client. */
+export const tasksSyncRpc = defineRpc({
+  name: "tasks.sync",
+  input: z.object({ originsSince: z.string().optional() }),
+  output: z.object({
+    reads: tasksReadsRpc.output.shape.reads.nullable(),
+    unreads: tasksUnreadsRpc.output.shape.unreads.nullable(),
+    origins: tasksParentOriginsRpc.output.nullable(),
+  }),
+});
+
 /** One row of a provider subagent's timeline, as far as the details read it: its kind, text and time. */
 export const subagentTimelineRowSchema = z.object({ type: z.string(), text: z.string().optional(), timestamp: z.string().optional() });
 
@@ -216,6 +312,23 @@ export const tasksSessionTokensRpc = defineRpc({
   input: z.object({ agentId: z.string().min(1) }),
   output: z.object({ tokens: sessionTokensSchema.nullable() }),
 });
+
+const sessionTokensWatchInput = z.object({ agentId: z.string().min(1) });
+const sessionTokensWatchEvent = z.object({ tokens: sessionTokensSchema.nullable() });
+
+/**
+ * The same figure pushed while a client holds it (Paseo 0.16+ on both ends):
+ * the server sends the current figure, then each change. A client whose host
+ * refuses it polls `tasks.session-tokens` instead.
+ *
+ * A literal rather than `defineSubscription`: the host supplies
+ * `@getpaseo/plugin`, and one before 0.16 has no such export to call.
+ */
+export const tasksSessionTokensWatch: PluginSubscriptionContract<typeof sessionTokensWatchInput, typeof sessionTokensWatchEvent> = {
+  name: "tasks.session-tokens.watch",
+  input: sessionTokensWatchInput,
+  event: sessionTokensWatchEvent,
+};
 
 /**
  * The Tasks chunk an install built (`scripts/build-client.mjs`): the code the

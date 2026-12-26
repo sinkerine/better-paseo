@@ -1,11 +1,12 @@
+vi.mock("../../client/state/home-directory", () => ({ useHomeDirectory: () => undefined }));
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import TestRenderer, { act } from "react-test-renderer";
-import { Animated } from "react-native";
+import { Animated, LayoutAnimation, StyleSheet } from "react-native";
 import "./helpers/quiet-renderer";
 
 vi.mock("react-native", async () => import("./helpers/rn-mock"));
-vi.mock("@getpaseo/plugin/client/react-native", async () => {
+vi.mock("@getpaseo/plugin/client/ui", async () => {
   const rn = await import("./helpers/rn-mock");
   return { ScrollView: rn.ScrollView, TextInput: rn.TextInput, Icon: () => null };
 });
@@ -38,7 +39,7 @@ const theme = {
   },
 };
 const board = {
-  params: EMPTY_PARAMS, defaults: { hideSubtasks: false, doneWindow: "24h" }, strings: BOARD_STRINGS.en,
+  params: EMPTY_PARAMS, hosts: { options: [], merged: false }, defaults: { hideSubtasks: false, doneWindow: "24h" }, strings: BOARD_STRINGS.en,
   showEmptyGroups: false, total: 0, tasks: { requestProjectIcon() {} }, setParams() {},
 } as unknown as BoardController;
 
@@ -119,7 +120,7 @@ describe("filter sheet groups", () => {
       renderer = TestRenderer.create(<FilterSheetBody board={board} theme={theme} options={{ agents: [], labels: [], workspaceGroups: [] }} showEmptyGroupsToggle laneWidth={{ value: "default", onChange() {} }} onDone={() => {}} />);
     });
     const ids = renderer!.root.findAll((node) => typeof node.type === "string" && ["filter-sheet-subtasks", "filter-sheet-empty-groups", "filter-sheet-lane-width", "filter-sheet-range-toggle", "filter-sheet-agents-toggle"].includes(node.props.testID)).map((node) => node.props.testID);
-    expect(ids).toEqual(["filter-sheet-subtasks", "filter-sheet-empty-groups", "filter-sheet-lane-width", "filter-sheet-range-toggle", "filter-sheet-agents-toggle"]);
+    expect(ids).toEqual(["filter-sheet-subtasks", "filter-sheet-lane-width", "filter-sheet-range-toggle", "filter-sheet-agents-toggle", "filter-sheet-empty-groups"]);
     const find = (id: string) => renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === id);
     expect(find("filter-sheet-lane-width").findAll((node) => typeof node.type === "string" && node.props.accessibilityRole === "radio")).toHaveLength(3);
     expect(find("filter-sheet-range-toggle").props.accessibilityState.expanded).toBe(true);
@@ -177,7 +178,7 @@ describe("filter sheet groups", () => {
     expect(toggle("filter-sheet-agents-toggle").props.accessibilityState.expanded).toBe(false);
     expect(toggle("filter-sheet-labels-toggle").props.accessibilityState.expanded).toBe(true);
     expect(toggle("filter-sheet-agents-content").props.accessibilityElementsHidden).toBe(true);
-    expect(timing).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ toValue: 0, duration: 140, useNativeDriver: false }));
+    expect(timing).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ toValue: 0, duration: 140, useNativeDriver: true }));
     act(() => toggle("filter-sheet-labels-toggle").props.onPress());
     expect(choices()).toHaveLength(2);
     act(() => toggle("filter-sheet-agents-toggle").props.onPress());
@@ -187,6 +188,77 @@ describe("filter sheet groups", () => {
     expect(setParams).not.toHaveBeenCalled();
     expect(timing).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ toValue: 1, duration: 180 }));
     timing.mockRestore();
+  });
+});
+
+describe("filter sheet fold motion", () => {
+  it("configures the native layout transaction before the group's state flips, and fades on the native driver", () => {
+    const find = (id: string) => renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === id);
+    const seen: string[] = [];
+    // The transaction must be configured while the committed tree still shows the old state.
+    const configure = vi.spyOn(LayoutAnimation, "configureNext").mockImplementation((config) => { seen.push(`${(config as { duration: number }).duration}:${find("filter-sheet-agents-toggle").props.accessibilityState.expanded}`); });
+    const timing = vi.spyOn(Animated, "timing");
+    render(board, { agents: [{ id: "codex", label: "Codex", count: 1, on: false }], labels: [], workspaceGroups: [] });
+    const content = () => find("filter-sheet-agents-content");
+    expect(StyleSheet.flatten(content().props.style)).toMatchObject({ height: 0, overflow: "hidden" });
+    act(() => find("filter-sheet-agents-toggle").props.onPress());
+    expect(seen).toEqual(["180:false"]);
+    expect(find("filter-sheet-agents-toggle").props.accessibilityState.expanded).toBe(true);
+    // Height follows the state directly: no JS-driven height animation.
+    expect(StyleSheet.flatten(content().props.style).height).toBeUndefined();
+    expect(timing.mock.calls.every(([, config]) => (config as { useNativeDriver: boolean }).useNativeDriver)).toBe(true);
+    act(() => find("filter-sheet-agents-toggle").props.onPress());
+    expect(configure).toHaveBeenLastCalledWith(expect.objectContaining({ duration: 140 }));
+    expect(StyleSheet.flatten(content().props.style).height).toBe(0);
+    configure.mockRestore();
+    timing.mockRestore();
+  });
+
+  it("keeps the measured height animation on web, where no layout transaction exists", () => {
+    vi.stubGlobal("__rnMockOS", "web");
+    const configure = vi.spyOn(LayoutAnimation, "configureNext");
+    const timing = vi.spyOn(Animated, "timing");
+    render(board, { agents: [{ id: "codex", label: "Codex", count: 1, on: false }], labels: [], workspaceGroups: [] });
+    const find = (id: string) => renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === id);
+    act(() => find("filter-sheet-agents-toggle").props.onPress());
+    expect(configure).not.toHaveBeenCalled();
+    expect(timing).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ toValue: 1, duration: 180, useNativeDriver: false }));
+    configure.mockRestore();
+    timing.mockRestore();
+  });
+
+  it("does not configure a layout transaction with reduced motion", async () => {
+    const motion = await import("../../client/ui/use-reduced-motion");
+    const reduced = vi.spyOn(motion, "useReducedMotion").mockReturnValue(true);
+    const configure = vi.spyOn(LayoutAnimation, "configureNext");
+    render(board, { agents: [], labels: [], workspaceGroups: [] });
+    act(() => renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === "filter-sheet-agents-toggle").props.onPress());
+    expect(configure).not.toHaveBeenCalled();
+    configure.mockRestore();
+    reduced.mockRestore();
+  });
+});
+
+describe("filter sheet row highlight", () => {
+  it.each([true, false])("draws group titles, switches and sort rows as a rounded rectangle that bleeds past the content edge (phone: %s)", (phone) => {
+    act(() => {
+      renderer = TestRenderer.create(<FilterSheetBody board={board} theme={theme} options={{ agents: [], labels: [], workspaceGroups: [] }} phone={phone} showEmptyGroupsToggle onDone={() => {}} />);
+    });
+    const find = (id: string) => renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === id);
+    act(() => find("filter-sheet-sort-group-toggle").props.onPress());
+    const pressable = (match: (props: Record<string, unknown>) => boolean) => renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && match(node.props))[0]!;
+    const rows = [
+      ...["filter-sheet-agents-toggle", "filter-sheet-workspaces-toggle", "filter-sheet-empty-groups"].map((id) => pressable((props) => props.testID === id)),
+      pressable((props) => props.accessibilityRole === "menuitem"),
+    ];
+    for (const row of rows) {
+      expect(StyleSheet.flatten(row.props.style)).toMatchObject({ marginHorizontal: -8, paddingHorizontal: 8, borderRadius: 6 });
+    }
+    // A fold's clip widens by the same bleed so the rows inside keep their corners.
+    expect(StyleSheet.flatten(find("filter-sheet-sort-group-content").props.style).marginHorizontal).toBe(-8);
+    // The phone sheet's content line and the narrow web panel's padding are both 16.
+    expect(StyleSheet.flatten(find("filter-sheet-workspace-header").props.style).paddingHorizontal).toBe(16);
+    expect(StyleSheet.flatten(find("filter-sheet-footer").props.style).paddingHorizontal).toBe(16);
   });
 });
 
@@ -238,7 +310,7 @@ describe("project filter", () => {
     });
     const find = (id: string) => renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === id);
     const order = renderer!.root.findAll((node) => typeof node.type === "string" && ["filter-sheet-agents-toggle", "filter-sheet-projects-toggle", "filter-sheet-workspaces-toggle", "filter-sheet-labels-toggle"].includes(node.props.testID)).map((node) => node.props.testID);
-    expect(order).toEqual(["filter-sheet-agents-toggle", "filter-sheet-projects-toggle", "filter-sheet-workspaces-toggle", "filter-sheet-labels-toggle"]);
+    expect(order).toEqual(["filter-sheet-agents-toggle", "filter-sheet-labels-toggle", "filter-sheet-projects-toggle", "filter-sheet-workspaces-toggle"]);
     expect(find("filter-sheet-projects-toggle").props.accessibilityLabel).toBe("项目");
     act(() => find("filter-sheet-projects-toggle").props.onPress());
     const input = find("filter-sheet-project-header").find((node) => typeof node.type === "string" && node.props.accessibilityLabel === BOARD_STRINGS.zh.sheetSearch);
@@ -281,6 +353,7 @@ describe("filter sheet scrollbar", () => {
     expect(css).toContain('[data-bcdetails="inset"][data-bcscrolling]');
     expect(css).toContain('[data-bcdetails="inset"][data-bcscrolling]::-webkit-scrollbar-thumb:hover');
     expect(css).not.toContain('[data-bcdetails="inset"]::-webkit-scrollbar-thumb:hover');
+    expect(css).toMatch(/\[data-bcdetailchat\] \[data-testid="agent-chat-scroll"\] > div \{[^}]*padding-left: 4px !important;[^}]*padding-right: 8px !important;/);
     expect(element.hasAttribute("data-bcscrolling")).toBe(false);
 
     const scrollEvent = () => listeners.get("scroll")!({ target: element } as unknown as Event);
@@ -320,5 +393,35 @@ describe("filter sheet scrollbar", () => {
     expect(scroll.props.showsVerticalScrollIndicator).toBe(true);
     expect(scroll.props.dataSet).toBeUndefined();
     expect(scroll.props.scrollIndicatorInsets).toEqual({ bottom: 8 });
+  });
+});
+
+describe("filter sheet hosts", () => {
+  const hostOption = (id: string, label: string, on: boolean, online = true, count = 1) => ({ id, label, count, on, online, local: id === "own", glyph: "Server", color: "none" });
+  const groups = () => renderer!.root.findAll((node) => typeof node.type === "string" && node.props.testID === "filter-sheet-hosts-toggle");
+  const content = () => renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === "filter-sheet-hosts-content");
+
+  it("hides the host group with one configured host", () => {
+    render({ ...board, hosts: { options: [hostOption("own", "This Mac", false)], merged: false } } as unknown as BoardController);
+    expect(groups()).toHaveLength(0);
+  });
+
+  it("lists every host before the Agent group, and picks one", () => {
+    let params: BoardParams = EMPTY_PARAMS;
+    const controller = {
+      ...board,
+      hosts: { options: [hostOption("own", "This Mac", false), hostOption("studio", "Studio", false, false), hostOption("laptop", "Laptop", false)], merged: true },
+      setParams: (update: (current: BoardParams) => BoardParams) => { params = update(params); },
+    } as unknown as BoardController;
+    // The sheet lists every configured host, a host with no card too, with Show all off.
+    render(controller, { agents: [], labels: [], workspaceGroups: [], hosts: [hostOption("own", "This Mac", false), hostOption("studio", "Studio", false, false), hostOption("laptop", "Laptop", false, true, 0)] });
+    expect(groups()).toHaveLength(1);
+    const ids = renderer!.root.findAll((node) => typeof node.type === "string" && /^filter-sheet-(hosts|agents)-toggle$/.test(node.props.testID ?? "")).map((node) => node.props.testID);
+    expect(ids).toEqual(["filter-sheet-hosts-toggle", "filter-sheet-agents-toggle"]);
+    act(() => groups()[0]!.props.onPress());
+    const chips = content().findAll((node) => typeof node.type === "string" && node.props.accessibilityRole === "checkbox");
+    expect(chips.map((chip) => chip.findAll((node) => (node.type as unknown) === "Text").map((node) => node.children.join("")).join(""))).toEqual(["This Mac", `Studio · ${BOARD_STRINGS.en.hostOffline}`, "Laptop"]);
+    act(() => chips[1]!.props.onPress());
+    expect(params.hosts).toEqual(["studio"]);
   });
 });

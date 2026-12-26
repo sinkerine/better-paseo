@@ -12,7 +12,7 @@ vi.mock("react-native", async () => {
   return import("./helpers/rn-mock");
 });
 const clipboard = vi.hoisted(() => ({ copyText: vi.fn(async (_text: string) => {}), show: vi.fn(), error: vi.fn() }));
-vi.mock("@getpaseo/plugin/client/react-native", async () => {
+vi.mock("@getpaseo/plugin/client/ui", async () => {
   const rn = await import("./helpers/rn-mock");
   return {
     Icon: rn.View,
@@ -20,7 +20,6 @@ vi.mock("@getpaseo/plugin/client/react-native", async () => {
     TextInput: rn.TextInput,
     copyText: clipboard.copyText,
     useToast: () => ({ show: clipboard.show, error: clipboard.error }),
-    useRevealedText: (text: string) => text,
   };
 });
 vi.mock("@getpaseo/plugin/client", () => ({
@@ -54,6 +53,7 @@ vi.mock("../../client/web", () => ({
   bindDetailsEscape: () => () => {},
   bindTouchDismiss: () => () => {},
   openToolbarDetailsLayer: () => () => {},
+  pinTooltipLayer: () => () => {},
   suppressTouchCallout: () => {},
 }));
 import { StyleSheet } from "react-native";
@@ -174,16 +174,87 @@ describe("the image viewer's hover names", () => {
     act(() => renderer.unmount());
   });
 
-  it("keeps the buttons' look: 24 square on web, surface2, muted icon turning foreground on hover", () => {
+  it("keeps the button targets and uses an icon-sized circular surface, brightening on hover", () => {
     const renderer = render();
     const zoomIn = buttons(renderer)[0]!;
     const style = StyleSheet.flatten(zoomIn.props.style) as Record<string, unknown>;
-    expect(style).toMatchObject({ width: 24, height: 24, backgroundColor: tokens.v2.surface2 });
+    expect(style).toMatchObject({ width: 24, height: 24 });
+    const fill = StyleSheet.flatten(zoomIn.findByProps({ testID: "toolbar-icon-fill" }).props.style);
+    expect(fill).toMatchObject({ width: 24, height: 24, borderRadius: 12, backgroundColor: tokens.v2.surface2 });
+    const disabledFill = StyleSheet.flatten(buttons(renderer)[2]!.findByProps({ testID: "toolbar-icon-fill" }).props.style);
+    expect(disabledFill.backgroundColor).toBe(tokens.v2.surface2);
     expect(iconColor(zoomIn)).toBe(tokens.foregroundMuted);
     act(() => zoomIn.props.onHoverIn());
     expect(iconColor(buttons(renderer)[0]!)).toBe(tokens.foreground);
     const reset = StyleSheet.flatten(buttons(renderer)[2]!.props.style) as Record<string, unknown>;
     expect(reset.opacity).toBe(0.5);
     act(() => renderer.unmount());
+  });
+});
+
+describe("the image viewer's web popover layer and Escape handling (#107)", () => {
+  it("opens as a top-layer manual popover, closes on Escape while consuming the event, and hides the popover on unmount", () => {
+    const keyListeners: Array<(event: KeyboardEvent) => void> = [];
+    const ownerDocument = {
+      addEventListener: vi.fn((type: string, listener: (event: KeyboardEvent) => void, capture?: boolean) => {
+        if (type === "keydown" && capture) keyListeners.push(listener);
+      }),
+      removeEventListener: vi.fn((type: string, listener: (event: KeyboardEvent) => void, capture?: boolean) => {
+        if (type === "keydown" && capture) {
+          const idx = keyListeners.indexOf(listener);
+          if (idx >= 0) keyListeners.splice(idx, 1);
+        }
+      }),
+    };
+    const attrs = new Map<string, string>();
+    const layerNode = {
+      ownerDocument,
+      style: {} as Record<string, string>,
+      setAttribute: vi.fn((name: string, value: string) => attrs.set(name, value)),
+      showPopover: vi.fn(),
+      hidePopover: vi.fn(),
+    };
+    const onClose = vi.fn();
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    act(() => {
+      renderer = TestRenderer.create(
+        React.createElement(ImageViewer, {
+          open: true, onClose, uri: "data:image/png;base64,AAAA", width: 40, height: 30,
+          label: PATH, path: PATH, tokens,
+        }),
+        {
+          createNodeMock: (element) => (element.props as { testID?: string }).testID === "image-viewer-layer" ? layerNode : null,
+        },
+      );
+    });
+
+    expect(attrs.get("popover")).toBe("manual");
+    expect(layerNode.showPopover).toHaveBeenCalledTimes(1);
+    expect(keyListeners).toHaveLength(1);
+
+    // Composing or modified Escape must not close the viewer.
+    const ignored = {
+      key: "Escape", isComposing: true, defaultPrevented: false,
+      altKey: false, ctrlKey: false, metaKey: false, shiftKey: false,
+      preventDefault: vi.fn(), stopPropagation: vi.fn(), stopImmediatePropagation: vi.fn(),
+    } as unknown as KeyboardEvent;
+    keyListeners[0]!(ignored);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Bare Escape closes the viewer and stops propagation.
+    const escape = {
+      key: "Escape", isComposing: false, defaultPrevented: false,
+      altKey: false, ctrlKey: false, metaKey: false, shiftKey: false,
+      preventDefault: vi.fn(), stopPropagation: vi.fn(), stopImmediatePropagation: vi.fn(),
+    } as unknown as KeyboardEvent;
+    keyListeners[0]!(escape);
+    expect(escape.preventDefault).toHaveBeenCalledTimes(1);
+    expect(escape.stopPropagation).toHaveBeenCalledTimes(1);
+    expect(escape.stopImmediatePropagation).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    act(() => renderer.unmount());
+    expect(layerNode.hidePopover).toHaveBeenCalledTimes(1);
+    expect(keyListeners).toHaveLength(0);
   });
 });

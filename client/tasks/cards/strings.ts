@@ -1,21 +1,24 @@
 import type { TasksLanguage } from "../i18n";
-import type { StatusKind, WorkspaceKind } from "../model";
+import type { PermissionKind, StatusKind, TaskCard, TaskPermission, WorkspaceKind } from "../model";
+import { foldStrings } from "./fold-strings";
 
 /** The cards' own words; Chinese follows the prototype. */
 const en = {
   questions: {
-    question: (n: number) => `Question ${n}`, answered: (n: number, total: number) => `Answered ${n} / ${total}`, next: "Next", previous: "Previous question",
+    question: (n: number) => `Question ${n}`, answered: (n: number, total: number) => `Answered ${n} / ${total}`, next: "Next",
     title: "Answer questions", single: "Select one", multiple: "Select multiple", text: "Your answer", other: "Other answer",
-    optional: "Optional; you may submit an empty answer", submit: "Submit answers", close: "Close", sent: "Answer submitted",
+    optional: "Optional; you may submit an empty answer", submit: "Submit answers", close: "Close", sent: "Answer submitted", expandPreview: "Show more", collapsePreview: "Show less",
     changed: "This request changed or closed. Close this dialog and view the current question.",
     unsupported: "This request cannot be answered reliably through the host form protocol. No answer will be submitted here.",
     codexComma: "Codex synchronous multi-select answers cannot contain commas: the host would split your custom answer.",
     failed: (error: string) => `Could not send answer: ${error}`,
+    context: "Agent note", contextLoading: "Reading the agent's note", contextError: "Couldn't read the agent's note", contextRetry: "Retry", copyContext: "Copy agent note",
   },
   searchHits: {
     fields: { title: "Title", prompt: "First message", conversation: "Conversation", pr: "PR", label: "Label", branch: "Branch", folder: "Folder", project: "Project", workspace: "Workspace", path: "Path", model: "Model ID", id: "Task ID" },
     viewAll: (count: number) => `View all ${count} matches`,
     more: (count: number) => `+${count} matches`,
+    countOnly: (count: number) => `${count} matches`,
     count: (count: number, query: string) => `${count} matches · “${query}”`,
     dialog: "Search matches",
     close: "Close matches",
@@ -27,16 +30,28 @@ const en = {
     conversationUnavailable: "Conversation unavailable",
   },
   openInWorkspace: "Open in workspace",
+  awaitingAnswer: "Awaiting answer",
+  awaitingApproval: "Awaiting approval",
+  awaitingReview: "Awaiting review",
+  planRequest: "Plan",
+  viewPlan: "View plan",
   openTab: "Open",
+  focusHost: "Open and focus host…",
+  focusTitle: (host: string) => `Open task and focus ${host}?`,
+  focusMessage: "Paseo’s sidebar will show only this host, clear project and label filters, and save the new selection. Board filters stay unchanged.",
+  focusConfirm: "Open and focus",
   stop: "Stop",
   stopChildren: "Stop subtasks",
   confirmStop: "Confirm stop",
   confirmStopAll: "Stop all",
   stopOptions: "Stop options",
   stopOnlyThis: "Stop only this task",
+  archiveOptions: "Archive options",
+  archiveOnly: "Archive only this task",
+  archiveWithChildren: "Archive with subtasks",
   stopWithChildren: "Stop with subtasks",
   markRead: "Mark as read",
-  markUnread: "Mark as unread",
+  markUnread: "Keep unread",
   copySessionId: "Copy session ID",
   copyTitle: "Copy title",
   renameTitle: "Edit title",
@@ -45,6 +60,8 @@ const en = {
   undoTitle: "Restore previous title",
   generateTitle: "Generate title",
   dismissTitleError: "Dismiss title update message",
+  dismissTaskError: "Dismiss error message",
+  dismissTaskErrorFailed: "Could not dismiss error message",
   autoTitleFailed: (error: string) => `Title update: ${error}`,
   titleLabel: "Title",
   saveTitle: "Save",
@@ -56,11 +73,11 @@ const en = {
   /** The card menu's Filter: the board shows only cards sharing this card's agent, workspace or project. */
   filter: "Filter",
   filterAgent: "Only this Agent",
-  filterHost: "Only this host",
   filterWorkspace: "Only this workspace",
   filterProject: "Only this project",
   archived: "Archived",
   workspaceArchived: "Workspace archived",
+  hostOffline: "Offline",
   parentHistory: "History",
   parentHistoryHint: (archive: string | null, archived: boolean | null) => `${archive ? `Parent: ${archive}` : archived === false ? "Parent is not currently archived" : "Parent archive status unknown"}\nThe former relationship is inferred from archive timing and may be incorrect`,
   parentUnknown: "Parent task",
@@ -73,8 +90,8 @@ const en = {
   openParentTab: "Open in the parent's tab",
   subagentLabel: "In session",
   subagent: "A subtask inside this task's session, with no tab of its own",
-  /** A provider subagent's own card: read-only, opening its parent's tab. */
-  subagentCard: "A subtask inside its parent's session: read-only, with no tab of its own, so it opens its parent's",
+  /** A provider subagent's own card, opening its parent's tab. */
+  subagentCard: "A subtask inside its parent's session with no tab of its own, so it opens its parent's",
   more: (count: number) => `${count} more`,
   showFewer: "Show fewer",
   context: "Context",
@@ -83,6 +100,7 @@ const en = {
   contextTokens: (used: string, max: string) => `${used} / ${max} tokens`,
   sessionCost: (cost: string) => `Session cost ${cost}`,
   starting: "Starting",
+  waitingOn: (count: number) => `Waiting on ${count} ${count === 1 ? "item" : "items"}`,
   todoHint: (label: string, expanded: boolean) => `${label} · ${expanded ? "Click to collapse" : "Click to expand list"}`,
   subtasks: (total: number, parts: string) => `${total} ${total === 1 ? "subtask" : "subtasks"}: ${parts}`,
   status: {
@@ -96,8 +114,11 @@ const en = {
   /** Hover hints on a desktop card: what each mark on it means. */
   hint: {
     pair: (name: string, value: string) => `${name}: ${value}`,
-    project: "Project",
     host: "Host",
+    connection: "Connection",
+    address: "Address",
+    connectionTypes: { directTcp: "Direct TCP", directSocket: "Local socket", directPipe: "Named pipe", remoteSsh: "SSH", relay: "Relay", routed: "Routed via another host" },
+    project: "Project",
     workspace: "Workspace",
     status: "Status",
     stopped: "stopped manually",
@@ -116,6 +137,7 @@ const en = {
     subtasksStarted: "Subtasks started",
     subtasksRunning: "Subtasks have run",
     waitingSince: "Waiting for input since",
+    waitStarted: "Waiting since",
     lastTurn: "Last turn took",
     updated: "Last updated",
   },
@@ -127,7 +149,6 @@ const en = {
   } as Record<WorkspaceKind, string>,
   details: {
     project: "Project",
-    host: "Host",
     workspace: "Workspace",
     branch: "Branch",
     notGit: "Not a git directory",
@@ -186,10 +207,7 @@ const en = {
       turnOpenTip: (value: string) => `Last turn ${value}, not reported`,
       costShort: "Total",
       costWide: "Cost · Total",
-      costMissingShort: "Cost not reported",
-      costMissingWide: "Cost · Not reported",
       costTip: (value: string) => `Cost ${value}, total`,
-      costMissingTip: "Cost not reported",
       tokenShort: "Token",
       tokenWide: (detail: string) => `Token · ${detail}`,
       tokenMissingShort: "Token not reported",
@@ -210,15 +228,15 @@ const en = {
     moreRequests: (count: number) => `${count} more`,
     failedTitle: "Run failed",
     stoppedTitle: "Stopped manually",
-    showAll: (lines: number) => `Show all · ${lines} lines`,
-    showLess: "Show less",
+    showAll: foldStrings("en").showAll,
+    showLess: foldStrings("en").showLess,
     copyError: "Copy error",
     copy: "Copy",
     openLink: "Open link",
     locate: "Show on board",
     copied: "Copied",
     archived: "Archived",
-    tabOpen: "Open",
+    tabOpen: "Already open",
     expand: (title: string) => `Expand ${title}`,
     collapse: (title: string) => `Collapse ${title}`,
     timeline: {
@@ -255,27 +273,31 @@ const en = {
     uncommittedNote: "uncommitted changes",
     cannotJump: "can't open",
     unarchive: "Unarchive",
+    unarchiveSwitchHost: "Switch to this task's host to restore its archived workspace and unarchive",
+    unarchiveSwitchHostGeneric: "Switch to this task's host to unarchive",
     archive: "Archive",
     offBoard: "Not on the board",
   },
 };
 
-type CardStrings = typeof en;
+export type CardStrings = typeof en;
 
 const zh: CardStrings = {
   questions: {
-    question: (n) => `问题 ${n}`, answered: (n, total) => `已回答 ${n} / ${total}`, next: "下一个", previous: "上一个问题",
+    question: (n) => `问题 ${n}`, answered: (n, total) => `已回答 ${n} / ${total}`, next: "下一个",
     title: "回答问题", single: "单选", multiple: "多选", text: "填写回答", other: "其他回答",
-    optional: "此项可选，可以提交空答案", submit: "提交答案", close: "关闭", sent: "回答已提交",
+    optional: "此项可选，可以提交空答案", submit: "提交答案", close: "关闭", sent: "回答已提交", expandPreview: "展开全文", collapsePreview: "收起",
     changed: "问题已变更或关闭，请关闭弹窗后重新查看当前问题。",
     unsupported: "宿主表单协议无法可靠表达此请求，当前弹窗不会提交答案。",
     codexComma: "Codex 同步多选的自定义回答不能包含逗号，宿主会将回答拆分。",
     failed: (error) => `发送回答失败：${error}`,
+    context: "Agent 说明", contextLoading: "正在读取 Agent 说明", contextError: "没能读取 Agent 说明", contextRetry: "重试", copyContext: "复制 Agent 说明",
   },
   searchHits: {
     fields: { title: "标题", prompt: "首条消息", conversation: "会话内容", pr: "PR", label: "标签", branch: "分支", folder: "文件夹", project: "项目", workspace: "工作区", path: "路径", model: "模型 ID", id: "任务 ID" },
     viewAll: (count) => `查看全部 ${count} 处命中`,
     more: (count) => `+${count} 处命中`,
+    countOnly: (count) => `${count} 处命中`,
     count: (count, query) => `${count} 处命中 ·「${query}」`,
     dialog: "搜索命中",
     close: "收起命中",
@@ -287,16 +309,28 @@ const zh: CardStrings = {
     conversationUnavailable: "会话内容无法读取",
   },
   openInWorkspace: "在工作区中打开",
+  awaitingAnswer: "待回答",
+  awaitingApproval: "待授权",
+  awaitingReview: "待确认",
+  planRequest: "计划",
+  viewPlan: "查看计划",
   openTab: "打开",
+  focusHost: "打开并聚焦主机…",
+  focusTitle: (host) => `打开任务并聚焦 ${host}？`,
+  focusMessage: "Paseo 侧边栏将只显示此主机，清除项目和标签筛选，并保存新范围。看板筛选不变。",
+  focusConfirm: "打开并聚焦",
   stop: "停止",
   stopChildren: "停止子任务",
   confirmStop: "确认停止",
   confirmStopAll: "确认停止全部",
   stopOptions: "停止选项",
   stopOnlyThis: "仅停止此任务",
+  archiveOptions: "归档选项",
+  archiveOnly: "仅归档当前卡片",
+  archiveWithChildren: "同时归档所有子任务",
   stopWithChildren: "连同子任务一起停止",
   markRead: "标为已读",
-  markUnread: "标为未读",
+  markUnread: "保持未读",
   copySessionId: "复制会话 ID",
   copyTitle: "复制标题",
   renameTitle: "修改标题",
@@ -305,6 +339,8 @@ const zh: CardStrings = {
   undoTitle: "恢复原标题",
   generateTitle: "生成标题",
   dismissTitleError: "关闭标题更新提示",
+  dismissTaskError: "关闭错误提示",
+  dismissTaskErrorFailed: "关闭错误提示失败",
   autoTitleFailed: (error) => `标题更新：${error}`,
   titleLabel: "标题",
   saveTitle: "保存",
@@ -315,11 +351,11 @@ const zh: CardStrings = {
   copyProject: "复制项目名称",
   filter: "筛选",
   filterAgent: "只看此 Agent",
-  filterHost: "只看此主机",
   filterWorkspace: "只看此工作区",
   filterProject: "只看此项目",
   archived: "已归档",
   workspaceArchived: "工作区已归档",
+  hostOffline: "离线",
   parentHistory: "历史关联",
   parentHistoryHint: (archive, archived) => `${archive ? `父任务：${archive}` : archived === false ? "父任务当前未归档" : "父任务归档状态未知"}\n历史关联根据归档时间推测，可能有误`,
   parentUnknown: "父任务",
@@ -329,7 +365,7 @@ const zh: CardStrings = {
   openParentTab: "在父任务的 tab 中打开",
   subagentLabel: "会话内",
   subagent: "本任务会话里的子任务，没有自己的 tab",
-  subagentCard: "父任务会话里的子任务，只读，没有自己的 tab，打开的是父任务的 tab",
+  subagentCard: "父任务会话里的子任务，没有自己的 tab，打开的是父任务的 tab",
   more: (count) => `还有 ${count} 条`,
   showFewer: "收起",
   context: "上下文",
@@ -338,6 +374,7 @@ const zh: CardStrings = {
   contextTokens: (used, max) => `${used} / ${max} tokens`,
   sessionCost: (cost) => `会话费用 ${cost}`,
   starting: "启动中",
+  waitingOn: (count) => `等待 ${count} 项完成`,
   todoHint: (label, expanded) => `${label} · ${expanded ? "点按收起" : "点按展开清单"}`,
   subtasks: (total, parts) => `${total} 个子任务：${parts}`,
   status: {
@@ -350,8 +387,11 @@ const zh: CardStrings = {
   },
   hint: {
     pair: (name, value) => `${name}：${value}`,
-    project: "项目",
     host: "主机",
+    connection: "连接类型",
+    address: "地址",
+    connectionTypes: { directTcp: "TCP 直连", directSocket: "本地套接字", directPipe: "命名管道", remoteSsh: "SSH", relay: "中继", routed: "经主机转发" },
+    project: "项目",
     workspace: "工作区",
     status: "状态",
     stopped: "已手动停止",
@@ -370,6 +410,7 @@ const zh: CardStrings = {
     subtasksStarted: "子任务开始",
     subtasksRunning: "子任务已运行",
     waitingSince: "开始等待输入",
+    waitStarted: "开始等待",
     lastTurn: "上一轮耗时",
     updated: "最后更新",
   },
@@ -381,7 +422,6 @@ const zh: CardStrings = {
   },
   details: {
     project: "项目",
-    host: "主机",
     workspace: "工作区",
     branch: "分支",
     notGit: "非 git 目录",
@@ -434,10 +474,7 @@ const zh: CardStrings = {
       turnOpenTip: (value) => `上一轮耗时 ${value}，未上报`,
       costShort: "累计",
       costWide: "费用 · 累计",
-      costMissingShort: "费用未上报",
-      costMissingWide: "费用 · 未上报",
       costTip: (value) => `费用 ${value}，累计`,
-      costMissingTip: "费用未上报",
       tokenShort: "Token",
       tokenWide: (detail) => `Token · ${detail}`,
       tokenMissingShort: "Token 未上报",
@@ -458,8 +495,8 @@ const zh: CardStrings = {
     moreRequests: (count) => `还有 ${count} 个请求`,
     failedTitle: "运行失败",
     stoppedTitle: "已手动停止",
-    showAll: (lines) => `展开全部 · 共 ${lines} 行`,
-    showLess: "收起",
+    showAll: foldStrings("zh").showAll,
+    showLess: foldStrings("zh").showLess,
     copyError: "复制错误",
     copy: "复制",
     openLink: "打开链接",
@@ -503,6 +540,8 @@ const zh: CardStrings = {
     uncommittedNote: "未提交改动",
     cannotJump: "无法跳转",
     unarchive: "取消归档",
+    unarchiveSwitchHost: "需切换到该任务所属主机，才能恢复已归档的工作区并取消归档",
+    unarchiveSwitchHostGeneric: "需切换到该任务所属主机才能取消归档",
     archive: "归档",
     offBoard: "不在看板上",
   },
@@ -510,6 +549,13 @@ const zh: CardStrings = {
 
 export function cardStrings(language: TasksLanguage): CardStrings {
   return language === "zh" ? zh : en;
+}
+
+/** The count can include a subtask already listed on this card. Never add the two. */
+export function waitingHint(card: TaskCard, strings: CardStrings): string | null {
+  if (!card.waitingOn || card.stoppedManually || card.error) return null;
+  if (card.status !== "done" && card.status !== "unread" && !card.waitingOnSubtasks) return null;
+  return strings.waitingOn(card.waitingOn);
 }
 
 const STATUS_ORDER: readonly StatusKind[] = ["running", "needs_input", "unread", "failed", "done", "archived"];
@@ -523,4 +569,25 @@ export function subtaskSummary(children: readonly { status: StatusKind }[], lang
     .map((kind) => `${counts.get(kind)} ${strings.status[kind]}`)
     .join(" · ");
   return strings.subtasks(children.length, parts);
+}
+
+/**
+ * What a waiting request's divider says it waits for: a question, or an
+ * unknown request answered in the tab, waits for an answer; a plan for its
+ * review (Implement or Reject); a tool or a mode change for approval.
+ */
+export function requestDividerLabel(kind: PermissionKind, strings: CardStrings): string {
+  if (kind === "question" || kind === "other") return strings.awaitingAnswer;
+  if (kind === "plan") return strings.awaitingReview;
+  return strings.awaitingApproval;
+}
+
+/**
+ * A request's title as the card and the details show it. A plan arrives
+ * named after its tool (Claude's "ExitPlanMode", Codex's "Plan"), which says
+ * nothing in either language, so it reads as the plan it is.
+ */
+export function requestTitle(permission: Pick<TaskPermission, "kind" | "title">, strings: CardStrings): string {
+  if (permission.kind === "plan" && (permission.title === "ExitPlanMode" || permission.title === "Plan")) return strings.planRequest;
+  return permission.title;
 }

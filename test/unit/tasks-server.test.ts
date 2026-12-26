@@ -1,3 +1,4 @@
+import { mkdirSync } from "node:fs";
 import { chmod, mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -31,7 +32,7 @@ const noHost: HostAccess = { available: () => false, connect: async () => null }
 async function registerHandlers(host: HostAccess = noHost): Promise<Map<string, Handler>> {
   vi.resetModules();
   const { registerTasksServer } = await import("../../server/tasks/register");
-  const { createStopMarks } = await import("../../server/tasks/stop-marks");
+  const { createStopMarks, createSubagentReads } = await import("../../server/tasks/stop-marks");
   const handlers = new Map<string, Handler>();
   const server = {
     registerSettings() {},
@@ -45,14 +46,14 @@ async function registerHandlers(host: HostAccess = noHost): Promise<Map<string, 
       handlers.set(contract.name, handler);
     },
   } as unknown as PluginServerContext;
-  registerTasksServer(server, createStopMarks(join(tempRoot, "tasks-stops.json")), undefined, host, createStopMarks(join(tempRoot, "tasks-reads.json")), undefined, undefined, createStopMarks(join(tempRoot, "tasks-unreads.json")));
+  registerTasksServer(server, createStopMarks(join(tempRoot, "tasks-stops.json")), undefined, host, createStopMarks(join(tempRoot, "tasks-reads.json")), undefined, undefined, createStopMarks(join(tempRoot, "tasks-unreads.json")), createSubagentReads(join(tempRoot, "provider-reads.json")));
   return handlers;
 }
 
 async function invoke<T>(handlers: Map<string, Handler>, name: string, input: unknown, context?: PaseoApi): Promise<T> {
   const handler = handlers.get(name);
   if (!handler) throw new Error(`Missing test handler: ${name}`);
-  const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent: { cwd: tempRoot, workspaceId: "workspace-a" } }) }) }, workspaces: { ref: () => ({ refresh: async () => ({ id: "workspace-a" }) }) } } as unknown as PaseoApi;
+  const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent: { cwd: tempRoot, workspaceId: "workspace-a", status: "running", pendingPermissions: [] } }) }) }, workspaces: { ref: () => ({ refresh: async () => ({ id: "workspace-a" }) }) } } as unknown as PaseoApi;
   return await handler(input, { paseo: context ?? paseo }) as T;
 }
 
@@ -102,7 +103,87 @@ afterEach(async () => {
   await rm(tempRoot, { recursive: true, force: true });
 });
 
+describe("Tasks server session tokens subscription", () => {
+  // Sharing, change-only sends and the release are `createSessionTokenWatch`'s (session-tokens-server.test.ts).
+  it("refuses a call without a subscriber, as a host before 0.16 would make it", async () => {
+    const handlers = await registerHandlers();
+    const handler = handlers.get("tasks.session-tokens.watch") as unknown as (input: unknown, context: unknown) => void;
+    expect(() => handler({ agentId: "agent-a" }, { paseo: {} })).toThrow(/subscription/);
+    expect(() => handler({ agentId: "agent-a" }, undefined)).toThrow(/subscription/);
+  });
+
+  it("sends the figure to a subscriber at once, stops when it leaves, and starts nothing for one already gone", async () => {
+    const handlers = await registerHandlers();
+    const handler = handlers.get("tasks.session-tokens.watch") as unknown as (input: unknown, context: unknown) => void;
+    expect(handler).toBeTypeOf("function");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
+    try {
+      const refresh = vi.fn(async () => ({ agent: { provider: "claude", cwd: tempRoot, createdAt: "2026-10-22T13:00:00Z", persistence: null } }));
+      const paseo = { agents: { ref: () => ({ refresh }) } };
+      const push = vi.fn(async () => {});
+      const controller = new AbortController();
+      handler({ agentId: "agent-a" }, { paseo, push, signal: controller.signal });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(push).toHaveBeenCalledWith({ tokens: null });
+      // Held: the agent is asked for again every few seconds.
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(refresh).toHaveBeenCalledTimes(2);
+      // The wall clock set back ten minutes does not hold the asks.
+      vi.setSystemTime(Date.now() - 600_000);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(refresh).toHaveBeenCalledTimes(3);
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(refresh).toHaveBeenCalledTimes(3);
+      expect(push).toHaveBeenCalledTimes(1);
+      const gone = new AbortController();
+      gone.abort();
+      handler({ agentId: "agent-b" }, { paseo, push, signal: gone.signal });
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(push).toHaveBeenCalledTimes(1);
+      expect(refresh).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("Tasks server stop RPC", () => {
+  it("dismisses idle Codex async questions without starting a new turn", async () => {
+    process.env.PASEO_CLI = await executable(tempRoot);
+    const respondToPermission = vi.fn(async () => {});
+    const paseo = { agents: { ref: () => ({
+      refresh: async () => ({ agent: { status: "idle", pendingPermissions: [
+        { id: "question", provider: "codex", name: "request_user_input_async" },
+        { id: "other", provider: "codex", name: "other" },
+      ] } }),
+      respondToPermission,
+    }) } } as unknown as PaseoApi;
+    const handlers = await registerHandlers();
+    await expect(invoke(handlers, "tasks.stop", { agentIds: ["agent-a"] }, paseo)).resolves.toEqual({ results: [{ agentId: "agent-a", ok: true, error: null }] });
+    expect(respondToPermission).toHaveBeenCalledExactlyOnceWith({ requestId: "question", response: { behavior: "deny", message: "Interrupted" } });
+    expect(execCommand).not.toHaveBeenCalled();
+  });
+
+  it("reports a dismissal failure without recording a stop", async () => {
+    process.env.PASEO_CLI = await executable(tempRoot);
+    const paseo = { agents: { ref: () => ({
+      refresh: async () => ({ agent: { status: "idle", pendingPermissions: [{ id: "question", provider: "codex", name: "request_user_input_async" }] } }),
+      respondToPermission: async () => { throw new Error("Question is no longer pending"); },
+    }) } } as unknown as PaseoApi;
+    const handlers = await registerHandlers();
+    await expect(invoke(handlers, "tasks.stop", { agentIds: ["agent-a"] }, paseo)).resolves.toEqual({ results: [{ agentId: "agent-a", ok: false, error: "Question is no longer pending" }] });
+    await expect(invoke(handlers, "tasks.stopped", {})).resolves.toEqual({ stops: [] });
+  });
+
+  it("reports a no-op when the agent stops before the CLI acts", async () => {
+    process.env.PASEO_CLI = await executable(tempRoot);
+    execCommand.mockResolvedValue({ stdout: JSON.stringify({ stoppedCount: 0, agentIds: [] }), stderr: "" });
+    const handlers = await registerHandlers();
+    await expect(invoke(handlers, "tasks.stop", { agentIds: ["agent-a"] })).resolves.toEqual({ results: [{ agentId: "agent-a", ok: false, error: "Paseo CLI did not stop the agent." }] });
+    await expect(invoke(handlers, "tasks.stopped", {})).resolves.toEqual({ stops: [] });
+  });
+
   it("prefers an executable PASEO_CLI, reports capability, and passes the host environment", async () => {
     const configured = await executable(tempRoot, "configured paseo");
     const pathCandidate = await executable(join(tempRoot, "bin"));
@@ -223,7 +304,7 @@ describe("Tasks server stop RPC", () => {
       if (agentId === "agent-exit") throw Object.assign(new Error("failed"), { code: 7 });
       if (agentId === "agent-timeout") throw Object.assign(new Error("timed out"), { code: "ETIMEDOUT" });
       if (agentId === "agent-json") return { stdout: "not json", stderr: "" };
-      return { stdout: validJson, stderr: "" };
+      return { stdout: JSON.stringify({ stoppedCount: 1, agentIds: [agentId] }), stderr: "" };
     });
     const handlers = await registerHandlers();
 
@@ -252,7 +333,7 @@ describe("Tasks server stopped record", () => {
   it("remembers successful stops with their time, newest last, and forgets nothing it did not stop", async () => {
     process.env.PASEO_CLI = await executable(tempRoot);
     execCommand.mockImplementation(async (_cli: string, args: string[]) =>
-      args[2] === "agent-bad" ? Promise.reject(Object.assign(new Error("boom"), { code: 1 })) : { stdout: validJson, stderr: "" });
+      args[2] === "agent-bad" ? Promise.reject(Object.assign(new Error("boom"), { code: 1 })) : { stdout: JSON.stringify({ stoppedCount: 1, agentIds: [args[2]] }), stderr: "" });
     const handlers = await registerHandlers();
     await expect(invoke(handlers, "tasks.stopped", {})).resolves.toEqual({ stops: [] });
     await invoke(handlers, "tasks.stop", { agentIds: ["agent-a", "agent-bad", "agent-b"] });
@@ -284,20 +365,115 @@ describe("Tasks server unarchive RPC", () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 
-  it("does not reload when workspace recovery fails or needs to recreate a worktree", async () => {
+  it("rebuilds a removed worktree through Paseo before reloading its agent", async () => {
     process.env.PASEO_CLI = await executable(tempRoot);
-    const inspectWorkspaceRecovery = vi.fn().mockResolvedValueOnce({ kind: "unavailable", message: "Workspace missing" }).mockResolvedValueOnce({ kind: "recoverable", action: "restore" }).mockResolvedValueOnce({ kind: "recoverable", action: "unarchive" });
+    const order: string[] = [];
+    const inspectWorkspaceRecovery = vi.fn(async () => ({ kind: "recoverable" as const, action: "restore" as const }));
+    const restoreWorkspace = vi.fn(async () => { order.push("restore"); });
+    const close = vi.fn(async () => {});
+    const host: HostAccess = { available: () => true, connect: async () => ({ inspectWorkspaceRecovery, restoreWorkspace, close }) as never };
+    const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent: { cwd: join(tempRoot, "removed-worktree"), workspaceId: "workspace-a" } }) }) }, workspaces: { ref: () => ({ refresh: async () => null }) } } as unknown as PaseoApi;
+    execCommand.mockImplementation(async (_cli: string, args: string[]) => {
+      order.push(args[1]!);
+      return { stdout: args[1] === "inspect" ? JSON.stringify({ Archived: true }) : "{}", stderr: "" };
+    });
+    const handlers = await registerHandlers(host);
+    await expect(invoke(handlers, "tasks.unarchive", { agentId: "agent-a" }, paseo)).resolves.toEqual({ ok: true, error: null });
+    expect(inspectWorkspaceRecovery).toHaveBeenCalledWith("workspace-a");
+    expect(restoreWorkspace).toHaveBeenCalledWith("workspace-a");
+    expect(order).toEqual(["restore", "inspect", "reload"]);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("continues when another request restored the workspace meanwhile", async () => {
+    process.env.PASEO_CLI = await executable(tempRoot);
+    const cwd = join(tempRoot, "removed-worktree");
+    const refreshWorkspace = vi.fn().mockResolvedValueOnce(null).mockResolvedValue({ id: "workspace-a" });
+    const inspectWorkspaceRecovery = vi.fn(async () => ({ kind: "recoverable" as const, action: "restore" as const }));
+    const restoreWorkspace = vi.fn(async () => {
+      mkdirSync(cwd);
+      throw new Error("This workspace is not archived, but it is unavailable from the host.");
+    });
+    const close = vi.fn(async () => {});
+    const host: HostAccess = { available: () => true, connect: async () => ({ inspectWorkspaceRecovery, restoreWorkspace, close }) as never };
+    const paseo = {
+      agents: { ref: () => ({ refresh: async () => ({ agent: { cwd, workspaceId: "workspace-a" } }) }) },
+      workspaces: { ref: () => ({ refresh: refreshWorkspace }) },
+    } as unknown as PaseoApi;
+    execCommand
+      .mockResolvedValueOnce({ stdout: JSON.stringify({ Archived: true }), stderr: "" })
+      .mockResolvedValueOnce({ stdout: "{}", stderr: "" });
+    const handlers = await registerHandlers(host);
+
+    await expect(invoke(handlers, "tasks.unarchive", { agentId: "agent-a" }, paseo)).resolves.toEqual({ ok: true, error: null });
+    expect(restoreWorkspace).toHaveBeenCalledExactlyOnceWith("workspace-a");
+    expect(refreshWorkspace).toHaveBeenCalledTimes(2);
+    expect(execCommand.mock.calls.map((call) => call[1])).toEqual([
+      ["agent", "inspect", "agent-a", "--json"],
+      ["agent", "reload", "agent-a", "--json"],
+    ]);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("continues when recovery inspection finds the workspace already restored", async () => {
+    process.env.PASEO_CLI = await executable(tempRoot);
+    const cwd = join(tempRoot, "removed-worktree");
+    const refreshWorkspace = vi.fn().mockResolvedValueOnce(null).mockResolvedValue({ id: "workspace-a" });
+    const inspectWorkspaceRecovery = vi.fn(async () => {
+      mkdirSync(cwd);
+      return { kind: "unavailable" as const, message: "This workspace is not archived, but it is unavailable from the host." };
+    });
+    const restoreWorkspace = vi.fn(async () => {});
+    const close = vi.fn(async () => {});
+    const host: HostAccess = { available: () => true, connect: async () => ({ inspectWorkspaceRecovery, restoreWorkspace, close }) as never };
+    const paseo = {
+      agents: { ref: () => ({ refresh: async () => ({ agent: { cwd, workspaceId: "workspace-a" } }) }) },
+      workspaces: { ref: () => ({ refresh: refreshWorkspace }) },
+    } as unknown as PaseoApi;
+    execCommand
+      .mockResolvedValueOnce({ stdout: JSON.stringify({ Archived: true }), stderr: "" })
+      .mockResolvedValueOnce({ stdout: "{}", stderr: "" });
+    const handlers = await registerHandlers(host);
+
+    await expect(invoke(handlers, "tasks.unarchive", { agentId: "agent-a" }, paseo)).resolves.toEqual({ ok: true, error: null });
+    expect(restoreWorkspace).not.toHaveBeenCalled();
+    expect(refreshWorkspace).toHaveBeenCalledTimes(2);
+    expect(execCommand.mock.calls.map((call) => call[1])).toEqual([
+      ["agent", "inspect", "agent-a", "--json"],
+      ["agent", "reload", "agent-a", "--json"],
+    ]);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not reload when workspace recovery is unavailable or restoring fails", async () => {
+    process.env.PASEO_CLI = await executable(tempRoot);
+    const inspectWorkspaceRecovery = vi.fn().mockResolvedValueOnce({ kind: "unavailable", message: "Workspace missing" }).mockResolvedValueOnce({ kind: "recoverable", action: "restore" });
     const restoreWorkspace = vi.fn(async () => { throw new Error("Restore failed"); });
     const close = vi.fn(async () => {});
     const host: HostAccess = { available: () => true, connect: async () => ({ inspectWorkspaceRecovery, restoreWorkspace, close }) as never };
     const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent: { cwd: tempRoot, workspaceId: "workspace-a" } }) }) }, workspaces: { ref: () => ({ refresh: async () => null }) } } as unknown as PaseoApi;
     const handlers = await registerHandlers(host);
     await expect(invoke(handlers, "tasks.unarchive", { agentId: "agent-a" }, paseo)).resolves.toEqual({ ok: false, error: "Workspace missing" });
-    await expect(invoke(handlers, "tasks.unarchive", { agentId: "agent-a" }, paseo)).resolves.toMatchObject({ ok: false });
     await expect(invoke(handlers, "tasks.unarchive", { agentId: "agent-a" }, paseo)).resolves.toEqual({ ok: false, error: "Restore failed" });
     expect(restoreWorkspace).toHaveBeenCalledTimes(1);
     expect(execCommand).not.toHaveBeenCalled();
-    expect(close).toHaveBeenCalledTimes(3);
+    expect(close).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not reload when Paseo can unarchive but the worktree is missing", async () => {
+    process.env.PASEO_CLI = await executable(tempRoot);
+    const inspectWorkspaceRecovery = vi.fn(async () => ({ kind: "recoverable" as const, action: "unarchive" as const }));
+    const restoreWorkspace = vi.fn(async () => {});
+    const close = vi.fn(async () => {});
+    const host: HostAccess = { available: () => true, connect: async () => ({ inspectWorkspaceRecovery, restoreWorkspace, close }) as never };
+    const paseo = { agents: { ref: () => ({ refresh: async () => ({ agent: { cwd: join(tempRoot, "removed-worktree"), workspaceId: "workspace-a" } }) }) }, workspaces: { ref: () => ({ refresh: async () => null }) } } as unknown as PaseoApi;
+    const handlers = await registerHandlers(host);
+    const result = await invoke<{ ok: boolean; error: string | null }>(handlers, "tasks.unarchive", { agentId: "agent-a" }, paseo);
+    expect(result).toMatchObject({ ok: false });
+    expect(result.error).toContain("directory_missing");
+    expect(restoreWorkspace).not.toHaveBeenCalled();
+    expect(execCommand).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledTimes(1);
   });
 
   it("does not restore or reload an archiving workspace", async () => {
@@ -436,6 +612,40 @@ describe("Tasks server read RPC", () => {
     return { host, clearAgentAttention, close };
   }
 
+  it("persists provider failure reads without clearing parent attention", async () => {
+    const { host, clearAgentAttention } = fakeHost(async () => {});
+    const handlers = await registerHandlers(host);
+    const updatedAt = new Date().toISOString();
+    await expect(invoke(handlers, "tasks.read-subagent", { parentAgentId: "parent", id: "a", updatedAt })).resolves.toMatchObject({ ok: true });
+    expect(clearAgentAttention).not.toHaveBeenCalled();
+    await invoke(handlers, "tasks.read", { agentIds: ["parent"], failures: [{ id: "b", updatedAt }] });
+    expect(clearAgentAttention).toHaveBeenCalledWith(["parent"]);
+    const { reads } = await invoke<{ reads: { agentId: string }[] }>(await registerHandlers(host), "tasks.reads", {});
+    expect(reads.find(r => r.agentId === "parent")).toMatchObject({ failureKeys: ["parent/" + JSON.stringify(["b", updatedAt])] });
+    expect(reads.map(r => r.agentId).sort()).toEqual(["parent", ...["a", "b"].map(id => "parent/" + JSON.stringify([id, updatedAt]))]);
+  });
+
+  it("merges provider occurrences when two parent reads finish in reverse order", async () => {
+    let finish!: () => void;
+    const blocked = new Promise<void>(resolve => { finish = resolve; });
+    const { host, clearAgentAttention } = fakeHost(async () => {});
+    clearAgentAttention.mockImplementationOnce(() => blocked);
+    const handlers = await registerHandlers(host);
+    const times = ["2026-10-22T09:20:00.000Z", "2026-10-22T09:21:00.000Z"];
+    const read = (updatedAt: string) => invoke(handlers, "tasks.read", {
+      agentIds: ["parent"], failures: [{ id: "child", updatedAt }],
+    });
+    const first = read(times[0]!);
+    await vi.waitFor(() => expect(clearAgentAttention).toHaveBeenCalledTimes(1));
+    await read(times[1]!);
+    finish();
+    await first;
+    const { reads } = await invoke<{ reads: { agentId: string; failureKeys?: string[] }[] }>(await registerHandlers(host), "tasks.reads", {});
+    const keys = times.map(at => "parent/" + JSON.stringify(["child", at]));
+    expect(reads.find(mark => mark.agentId === "parent")?.failureKeys?.sort()).toEqual(keys);
+    expect(reads.map(mark => mark.agentId)).toEqual(expect.arrayContaining(keys));
+  });
+
   it("reports the capability and clears the agents' attention over one connection", async () => {
     const { host, clearAgentAttention, close } = fakeHost(async () => {});
     const handlers = await registerHandlers(host);
@@ -541,6 +751,18 @@ describe("Tasks server unread RPC", () => {
     expect(after.unreads.map((mark) => mark.agentId)).toEqual(["agent-a", "agent-b"]);
   });
 
+  it("drops only the opened agents' unread marks, without the daemon", async () => {
+    const { host, connect } = daemonHost();
+    const handlers = await registerHandlers(host);
+    await expect(invoke(handlers, "tasks.unread", { agentIds: ["agent-a", "agent-b"] })).resolves.toEqual({ ok: true, error: null });
+    connect.mockClear();
+    await expect(invoke(handlers, "tasks.unread-clear", { agentIds: ["agent-a", "agent-c"] })).resolves.toEqual({ ok: true, error: null });
+    expect(connect).not.toHaveBeenCalled();
+    const { unreads } = await invoke<{ unreads: Array<{ agentId: string }> }>(handlers, "tasks.unreads", {});
+    expect(unreads.map((mark) => mark.agentId)).toEqual(["agent-b"]);
+    await expect(invoke(handlers, "tasks.unread-clear", { agentIds: ["bad/id"] })).resolves.toEqual({ ok: false, error: "Invalid agent ID." });
+  });
+
   it("writes nothing for a bad id, and does not connect when the daemon is unavailable", async () => {
     const { host, connect } = daemonHost();
     let handlers = await registerHandlers(host);
@@ -625,6 +847,7 @@ describe("Tasks server parent origins", () => {
       ensure: vi.fn(async () => {}),
       archived: vi.fn(() => new Promise<void>(() => {})),
       read: vi.fn(async () => ({ version: "v2", origins: [{ agentId: "child", parentAgentId: "parent" }] })),
+      stop: vi.fn(),
     };
     registerTasksServer(server, createStopMarks(join(tempRoot, "tasks-stops.json")), undefined, noHost, createStopMarks(join(tempRoot, "tasks-reads.json")), undefined, watch, createStopMarks(join(tempRoot, "tasks-unreads.json")));
     const paseo = {} as PaseoApi;
@@ -634,5 +857,265 @@ describe("Tasks server parent origins", () => {
     expect(watch.ensure).toHaveBeenCalledWith(paseo);
     await expect(handlers.get("tasks.parent-origins")!({ since: "v1" }, { paseo })).resolves.toEqual({ version: "v2", origins: [{ agentId: "child", parentAgentId: "parent" }] });
     expect(watch.read).toHaveBeenCalledWith(paseo, "v1");
+  });
+
+  it("batches ordinary marks and parent origins without provider marks", async () => {
+    const handlers = await registerHandlers();
+    await invoke(handlers, "tasks.unread", { agentIds: ["agent-a"] });
+    await invoke(handlers, "tasks.read-subagent", { parentAgentId: "parent", id: "a", updatedAt: "2026-11-05T06:27:39.958Z" });
+    const read = (name: string, input = {}) => handlers.get(name)!(input, {} as { paseo: PaseoApi });
+    const origins = await read("tasks.parent-origins") as { version: string };
+    expect(await read("tasks.reads")).toMatchObject({ reads: [{ agentId: expect.any(String) }] });
+    expect(await read("tasks.sync")).toEqual({
+      reads: [],
+      ...await read("tasks.unreads", { agentOnly: true }) as object,
+      origins,
+    });
+    const next = await read("tasks.sync", { originsSince: origins.version });
+    expect(next).toMatchObject({ origins: { origins: null } });
+  });
+
+  it("gates subagent and parent-origin watches on tasks.enabled and stops them when disabled (#64)", async () => {
+    vi.resetModules();
+    const { registerTasksServer } = await import("../../server/tasks/register");
+    const { createStopMarks } = await import("../../server/tasks/stop-marks");
+    type Hook = (event: unknown, context: { paseo: PaseoApi }) => unknown;
+    type SettingsState = { status: "ready"; revision: string; values: { enabled: boolean } } | { status: "invalid"; revision: string; error: string };
+    const hooks = new Map<string, Hook>();
+    const befores = new Map<string, Hook>();
+    const handlers = new Map<string, Handler>();
+    let current: SettingsState = { status: "ready", revision: "1", values: { enabled: false } };
+    const listeners = new Set<(state: SettingsState) => void>();
+    const emitSettings = (next: SettingsState) => {
+      current = next;
+      for (const listener of [...listeners]) listener(next);
+    };
+    const server = {
+      registerSettings(definition: { id: string }) {
+        if (definition.id !== "tasks") return { read: async () => ({ status: "ready", revision: "1", values: {} }), subscribe: () => () => {} };
+        return {
+          read: async () => current,
+          subscribe(listener: (state: SettingsState) => void) {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+        };
+      },
+      on(name: string, hook: Hook) {
+        hooks.set(name, hook);
+        return () => {};
+      },
+      before(name: string, hook: Hook) {
+        befores.set(name, hook);
+        return () => {};
+      },
+      handle(contract: { name: string }, handler: Handler) {
+        handlers.set(contract.name, handler);
+      },
+    } as unknown as PluginServerContext;
+    const subagents = {
+      registry: {} as never,
+      ensure: vi.fn(async () => {}),
+      loaded: vi.fn(),
+      read: vi.fn(async () => ({ version: "s1", subagents: [] })),
+      dropParent: vi.fn(),
+      stop: vi.fn(),
+    };
+    const parentOrigins = {
+      ensure: vi.fn(async () => {}),
+      archived: vi.fn(async () => {}),
+      read: vi.fn(async () => ({ version: "p1", origins: [] })),
+      stop: vi.fn(),
+    };
+    const readStore = createStopMarks(join(tempRoot, "tasks-reads.json"));
+    const unreadStore = createStopMarks(join(tempRoot, "tasks-unreads.json"));
+    const stop = registerTasksServer(
+      server,
+      createStopMarks(join(tempRoot, "tasks-stops.json")),
+      subagents,
+      noHost,
+      readStore,
+      undefined,
+      parentOrigins,
+      unreadStore,
+    );
+    const paseo = {} as PaseoApi;
+    // With tasks.enabled = false, hooks and RPCs must not start either watch.
+    await hooks.get("agent.turn_started")!({ agent: { id: "a1" } }, { paseo });
+    await befores.get("agent.session_open")!({ request: { agentId: "a1", purpose: "interactive", reason: "resume" } }, { paseo });
+    await hooks.get("agent.created")!({ agent: { id: "a2" } }, { paseo });
+    await hooks.get("agent.archived")!({ agent: { id: "a1" }, archivedAt: "2026-12-06T00:00:00.000Z" }, { paseo });
+    await expect(handlers.get("tasks.subagents")!({}, { paseo })).resolves.toEqual({ version: "disabled", subagents: [] });
+    await expect(handlers.get("tasks.subagents")!({ since: "disabled" }, { paseo })).resolves.toEqual({ version: "disabled", subagents: null });
+    await expect(handlers.get("tasks.parent-origins")!({}, { paseo })).resolves.toEqual({ version: "disabled", origins: [] });
+    await expect(handlers.get("tasks.sync")!({}, { paseo })).resolves.toMatchObject({
+      origins: { version: "disabled", origins: [] },
+    });
+    expect(subagents.ensure).not.toHaveBeenCalled();
+    expect(subagents.loaded).not.toHaveBeenCalled();
+    expect(subagents.read).not.toHaveBeenCalled();
+    expect(parentOrigins.ensure).not.toHaveBeenCalled();
+    expect(parentOrigins.archived).not.toHaveBeenCalled();
+    expect(parentOrigins.read).not.toHaveBeenCalled();
+
+    // Turning tasks.enabled on allows hooks and RPCs to run again.
+    emitSettings({ status: "ready", revision: "2", values: { enabled: true } });
+    await hooks.get("agent.turn_started")!({ agent: { id: "a1" } }, { paseo });
+    await befores.get("agent.session_open")!({ request: { agentId: "a1", purpose: "interactive", reason: "resume" } }, { paseo });
+    await expect(handlers.get("tasks.subagents")!({}, { paseo })).resolves.toEqual({ version: "s1", subagents: [] });
+    await expect(handlers.get("tasks.parent-origins")!({}, { paseo })).resolves.toEqual({ version: "p1", origins: [] });
+    expect(subagents.ensure).toHaveBeenCalledWith(paseo);
+    expect(subagents.loaded).toHaveBeenCalledWith(paseo, "a1");
+    expect(subagents.read).toHaveBeenCalledTimes(1);
+    expect(parentOrigins.ensure).toHaveBeenCalledWith(paseo);
+    expect(parentOrigins.read).toHaveBeenCalledTimes(1);
+
+    parentOrigins.ensure.mockClear();
+    await expect(handlers.get("tasks.sync")!({ originsSince: "p0" }, { paseo })).resolves.toMatchObject({
+      origins: { version: "p1", origins: [] },
+    });
+    expect(parentOrigins.ensure).toHaveBeenCalledWith(paseo);
+    expect(parentOrigins.read).toHaveBeenLastCalledWith(undefined, "p0");
+    expect(subagents.read).toHaveBeenCalledTimes(1);
+
+    // One stalled field must not block or clear either of the other two.
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      for (const field of ["reads", "unreads", "origins"] as const) {
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        if (field === "origins") parentOrigins.read.mockImplementationOnce(async () => { await gate; return { version: "p2", origins: [] }; });
+        else vi.spyOn(field === "reads" ? readStore : unreadStore, "list").mockImplementationOnce(async () => { await gate; return []; });
+        const pending = handlers.get("tasks.sync")!({ originsSince: "p0" }, { paseo });
+        await vi.advanceTimersByTimeAsync(2_000);
+        const response = await Promise.race([pending, new Promise((resolve) => setImmediate(() => resolve("blocked")))]);
+        release();
+        expect(response).toEqual({ reads: [], unreads: [], origins: { version: "p1", origins: [] }, [field]: null });
+        expect(error).toHaveBeenCalledWith("[better-paseo] tasks.sync", field, expect.any(Error));
+      }
+    } finally {
+      vi.useRealTimers();
+      error.mockRestore();
+    }
+
+    // Turning tasks.enabled back off stops both watches immediately.
+    subagents.stop.mockClear();
+    parentOrigins.stop.mockClear();
+    emitSettings({ status: "ready", revision: "3", values: { enabled: false } });
+    expect(subagents.stop).toHaveBeenCalledTimes(1);
+    expect(parentOrigins.stop).toHaveBeenCalledTimes(1);
+    stop();
+    expect(listeners.size).toBe(0);
+  });
+
+  it("handles settings read/subscribe races, read errors, invalid states, no-subscribe hosts, and teardown safely (#64)", async () => {
+    vi.resetModules();
+    const { registerTasksServer } = await import("../../server/tasks/register");
+    const { createStopMarks } = await import("../../server/tasks/stop-marks");
+    type Hook = (event: unknown, context: { paseo: PaseoApi }) => unknown;
+    type SettingsState = { status: "ready"; revision: string; values: { enabled: boolean } } | { status: "invalid"; revision: string; error: string };
+
+    // Case 1: subscribe update arrives before initial read settles, plus teardown while a read is in flight.
+    {
+      const handlers = new Map<string, Handler>();
+      const hooks = new Map<string, Hook>();
+      const listeners = new Set<(state: SettingsState) => void>();
+      let resolveRead!: (state: SettingsState) => void;
+      const read = vi.fn(() => new Promise<SettingsState>((resolve) => { resolveRead = resolve; }));
+      const server = {
+        registerSettings(definition: { id: string }) {
+          if (definition.id !== "tasks") return { read: async () => ({ status: "ready", revision: "1", values: {} }), subscribe: () => () => {} };
+          return {
+            read,
+            subscribe(listener: (state: SettingsState) => void) {
+              listeners.add(listener);
+              return () => listeners.delete(listener);
+            },
+          };
+        },
+        on(name: string, hook: Hook) { hooks.set(name, hook); return () => {}; },
+        before() { return () => {}; },
+        handle(contract: { name: string }, handler: Handler) { handlers.set(contract.name, handler); },
+      } as unknown as PluginServerContext;
+      const subagents = { registry: {} as never, ensure: vi.fn(async () => {}), loaded: vi.fn(), read: vi.fn(async () => ({ version: "s1", subagents: [] })), dropParent: vi.fn(), stop: vi.fn() };
+      const parentOrigins = { ensure: vi.fn(async () => {}), archived: vi.fn(async () => {}), read: vi.fn(async () => ({ version: "p1", origins: [] })), stop: vi.fn() };
+      const stop = registerTasksServer(server, createStopMarks(join(tempRoot, "race-stops.json")), subagents, noHost, createStopMarks(join(tempRoot, "race-reads.json")), undefined, parentOrigins, createStopMarks(join(tempRoot, "race-unreads.json")));
+      const paseo = {} as PaseoApi;
+
+      // Start an RPC that triggers initial read, then emit subscribe(disabled) before read resolves true.
+      const pendingRpc = handlers.get("tasks.subagents")!({}, { paseo });
+      for (const l of listeners) l({ status: "ready", revision: "2", values: { enabled: false } });
+      resolveRead({ status: "ready", revision: "1", values: { enabled: true } });
+      await expect(pendingRpc).resolves.toEqual({ version: "disabled", subagents: [] });
+      expect(subagents.read).not.toHaveBeenCalled();
+
+      // Invalid settings state disables watches.
+      for (const l of listeners) l({ status: "invalid", revision: "3", error: "broken" });
+      await expect(handlers.get("tasks.parent-origins")!({}, { paseo })).resolves.toEqual({ version: "disabled", origins: [] });
+      expect(parentOrigins.read).not.toHaveBeenCalled();
+
+      stop();
+    }
+
+    // Case 2: teardown during an in-flight read does not restart watches when the read resolves enabled.
+    {
+      const handlers = new Map<string, Handler>();
+      const hooks = new Map<string, Hook>();
+      let resolveRead!: (state: SettingsState) => void;
+      const server = {
+        registerSettings(definition: { id: string }) {
+          if (definition.id !== "tasks") return { read: async () => ({ status: "ready", revision: "1", values: {} }) };
+          return { read: () => new Promise<SettingsState>((resolve) => { resolveRead = resolve; }) };
+        },
+        on(name: string, hook: Hook) { hooks.set(name, hook); return () => {}; },
+        before() { return () => {}; },
+        handle(contract: { name: string }, handler: Handler) { handlers.set(contract.name, handler); },
+      } as unknown as PluginServerContext;
+      const subagents = { registry: {} as never, ensure: vi.fn(async () => {}), loaded: vi.fn(), read: vi.fn(async () => ({ version: "s1", subagents: [] })), dropParent: vi.fn(), stop: vi.fn() };
+      const parentOrigins = { ensure: vi.fn(async () => {}), archived: vi.fn(async () => {}), read: vi.fn(async () => ({ version: "p1", origins: [] })), stop: vi.fn() };
+      const stop = registerTasksServer(server, createStopMarks(join(tempRoot, "stop-stops.json")), subagents, noHost, createStopMarks(join(tempRoot, "stop-reads.json")), undefined, parentOrigins, createStopMarks(join(tempRoot, "stop-unreads.json")));
+      const paseo = {} as PaseoApi;
+      const pendingRpc = handlers.get("tasks.subagents")!({}, { paseo });
+      await hooks.get("agent.turn_started")!({ agent: { id: "a1" } }, { paseo });
+      stop();
+      resolveRead({ status: "ready", revision: "1", values: { enabled: true } });
+      await expect(pendingRpc).resolves.toEqual({ version: "disabled", subagents: [] });
+      await Promise.resolve();
+      expect(subagents.ensure).not.toHaveBeenCalled();
+      expect(subagents.read).not.toHaveBeenCalled();
+    }
+
+    // Case 3: host without subscribe re-reads on every call, and transient read failure keeps prior/default enabled state.
+    {
+      const handlers = new Map<string, Handler>();
+      let mode: "off" | "on" | "throw" = "off";
+      const server = {
+        registerSettings(definition: { id: string }) {
+          if (definition.id !== "tasks") return { read: async () => ({ status: "ready", revision: "1", values: {} }) };
+          return {
+            read: async () => {
+              if (mode === "throw") throw new Error("transient");
+              return { status: "ready", revision: "1", values: { enabled: mode === "on" } };
+            },
+          };
+        },
+        on() { return () => {}; },
+        before() { return () => {}; },
+        handle(contract: { name: string }, handler: Handler) { handlers.set(contract.name, handler); },
+      } as unknown as PluginServerContext;
+      const subagents = { registry: {} as never, ensure: vi.fn(async () => {}), loaded: vi.fn(), read: vi.fn(async () => ({ version: "s1", subagents: [] })), dropParent: vi.fn(), stop: vi.fn() };
+      const parentOrigins = { ensure: vi.fn(async () => {}), archived: vi.fn(async () => {}), read: vi.fn(async () => ({ version: "p1", origins: [] })), stop: vi.fn() };
+      const stop = registerTasksServer(server, createStopMarks(join(tempRoot, "nosub-stops.json")), subagents, noHost, createStopMarks(join(tempRoot, "nosub-reads.json")), undefined, parentOrigins, createStopMarks(join(tempRoot, "nosub-unreads.json")));
+      const paseo = {} as PaseoApi;
+      await expect(handlers.get("tasks.subagents")!({}, { paseo })).resolves.toEqual({ version: "disabled", subagents: [] });
+      mode = "on";
+      await expect(handlers.get("tasks.subagents")!({}, { paseo })).resolves.toEqual({ version: "s1", subagents: [] });
+      mode = "throw";
+      await expect(handlers.get("tasks.subagents")!({}, { paseo })).resolves.toEqual({ version: "s1", subagents: [] });
+      mode = "off";
+      await expect(handlers.get("tasks.subagents")!({}, { paseo })).resolves.toEqual({ version: "disabled", subagents: [] });
+      stop();
+    }
   });
 });

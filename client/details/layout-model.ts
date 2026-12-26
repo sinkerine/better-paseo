@@ -1,5 +1,16 @@
 import type { DetailsForm, LayoutInput } from "./contracts";
 
+/** The board's detail sidebar surfaces, as their DOM test ids name them. */
+export const SIDEBAR_SURFACE_SELECTOR = '[data-testid="sidebar-inline"], [data-testid="sidebar-floating"]';
+
+/** A rectangle in the stage's coordinates. */
+export interface StageRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
 export const DETAILS_BREAKPOINTS = {
   drawerEnter: 600,
   drawerLeave: 584,
@@ -15,8 +26,13 @@ export function sidePanelWidth(width: number, phoneLandscape = false): number {
   return Math.max(420, Math.min(640, width * 0.36));
 }
 
-export function floatingWidth(width: number): number {
-  return Math.min(width - 32, 760);
+/**
+ * `gutter` is the margin kept on each side. A stage measured from the
+ * timeline's content column already sits inside the timeline's own padding,
+ * so it passes 0 rather than doubling the margin.
+ */
+export function floatingWidth(width: number, gutter = 16): number {
+  return Math.min(width - gutter * 2, 760);
 }
 
 function fitsSide(input: LayoutInput): boolean {

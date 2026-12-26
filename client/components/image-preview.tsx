@@ -23,6 +23,7 @@ import {
   usePreviewPanel,
 } from "../ui/hover-preview";
 import type { ImageFile } from "../image-file";
+import { useShownImageUri } from "./shown-image-uri";
 
 interface ImagePreviewProps {
   /** The path as the tool reported it, selector and all. */
@@ -30,7 +31,7 @@ interface ImagePreviewProps {
   /** Null while the daemon is still reading the file. */
   file: ImageFile | null;
   tokens: ExtendedThemeTokens;
-  /** Opens the file (`useOpenPath`). */
+  /** Opens the file on the daemon's machine (`file.reveal`). */
   onReveal?: () => void;
   /**
    * In prose, outdent the card the way a tool row is outdented, so its icon
@@ -58,7 +59,7 @@ interface ImagePreviewProps {
  * The tallest a thumbnail grows. Past this the image scales down to fit; a
  * press opens it at the size of the window.
  */
-const MAX_HEIGHT = 480;
+export const MAX_IMAGE_THUMBNAIL_HEIGHT = 480;
 /**
  * The tallest a thumbnail grows inside a preview panel. On web the hover panel
  * is 360 tall (`PREVIEW_LIMIT`) and this leaves room for its toolbar, the path
@@ -182,6 +183,7 @@ export function ImagePreview({ path, file, tokens, onReveal, bleed = false, prev
         slot: {
           width: DISCLOSURE_HEADER.iconSlot,
           paddingRight: DISCLOSURE_HEADER.iconSlotPad,
+          marginRight: DISCLOSURE_HEADER.slotTrim,
           alignItems: "center",
           justifyContent: "center",
         },
@@ -243,7 +245,7 @@ export function ImagePreview({ path, file, tokens, onReveal, bleed = false, prev
   // The resting panel stays a thumbnail. Maximized, the picture takes the
   // height the window just gained instead of leaving it empty.
   const fillsPreview = preview && (panel?.maximized ?? false);
-  const maxHeight = preview ? PREVIEW_MAX_HEIGHT : MAX_HEIGHT;
+  const maxHeight = preview ? PREVIEW_MAX_HEIGHT : MAX_IMAGE_THUMBNAIL_HEIGHT;
   const frame =
     file?.width && file.height
       ? thumbnailFrame(file.width, file.height, maxHeight)
@@ -278,9 +280,11 @@ export function ImagePreview({ path, file, tokens, onReveal, bleed = false, prev
   );
 
   const zoomCursor = Platform.OS === "web" ? ({ cursor: "zoom-in" } as never) : null;
-  const picture = file?.dataUri ? (
+  // The card and its viewer show the same URL: one blob URL for both when the data URI needs one.
+  const shownUri = useShownImageUri(file?.dataUri ?? undefined);
+  const picture = shownUri ? (
     <Image
-      source={{ uri: file.dataUri }}
+      source={{ uri: shownUri }}
       style={fillsPreview ? styles.fillImage : styles.fill}
       resizeMode="contain"
       accessibilityLabel={path}
@@ -391,11 +395,11 @@ export function ImagePreview({ path, file, tokens, onReveal, bleed = false, prev
           )}
         </View>
       ) : null}
-      {viewable && file?.dataUri ? (
+      {viewable && file && shownUri ? (
         <ImageViewer
           open={viewing}
           onClose={() => setViewing(false)}
-          uri={file.dataUri}
+          uri={shownUri}
           width={file.width ?? null}
           height={file.height ?? null}
           label={path}

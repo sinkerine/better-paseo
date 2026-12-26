@@ -2,8 +2,10 @@ import React from "react";
 import TestRenderer, { act } from "react-test-renderer";
 import { expect, it, vi } from "vitest";
 import { setTasksArchivedLane, useTasks, type TasksHandle } from "../../client/tasks/data";
+import { forgetCarried, useCarriedTasks } from "../../client/tasks/board/carry";
 import { useSearchHistory } from "../../client/tasks/board/search-history";
-import { createFakePaseo, makeAgent } from "./helpers/fake-paseo";
+import { hostCalls, mergeHosts } from "../../client/tasks/data/all-hosts";
+import { createFakePaseo, keysetCursor, makeAgent } from "./helpers/fake-paseo";
 import "./helpers/quiet-renderer";
 
 vi.mock("react-native", () => import("./helpers/rn-mock"));
@@ -82,7 +84,7 @@ it("continues history loading when another subscription reports an error", async
   await act(async () => { tree.unmount(); });
 });
 
-it("ignores a failed page from a cleared search even if the same query is entered again", async () => {
+it.each([["", "query"], ["another"]])("ignores an old page failure after changing the search to '%s'", async (...queries) => {
   const agents = Array.from({ length: 80 }, (_, i) => makeAgent({ id: `cancel-${i}`, status: "idle", requiresAttention: false }));
   const fake = createFakePaseo({ agents });
   const api = fake.paseo.agents;
@@ -103,10 +105,10 @@ it("ignores a failed page from a cleared search even if the same query is entere
   let tree!: TestRenderer.ReactTestRenderer;
   await act(async () => { tree = TestRenderer.create(<Probe />); for (let i = 0; i < 20; i++) await Promise.resolve(); });
   expect(held).toBe(true);
-  query = "";
-  await act(async () => { tree.update(<Probe />); });
-  query = "query";
-  await act(async () => { tree.update(<Probe />); });
+  for (const next of queries) {
+    query = next;
+    await act(async () => { tree.update(<Probe />); });
+  }
   await act(async () => { rejectPage(new Error("cancelled")); for (let i = 0; i < 30; i++) await Promise.resolve(); });
   expect(tasks.historyError).toBeNull();
   expect(tasks.lanes.done.cards).toHaveLength(80);
@@ -230,8 +232,11 @@ it("ignores a failed search-only refresh page after search closes", async () => 
   query = "find";
   await act(async () => { tree.update(<Probe />); for (let i = 0; i < 30; i++) await Promise.resolve(); });
   const list = fake.paseo.agents.list.bind(fake.paseo.agents);
+  // The third done page starts after the 100th task in the done list's order.
+  const ordered = (await list({ filter: { statuses: ["idle", "closed"], includeBackground: true }, sort: [{ key: "updated_at", direction: "desc" }], page: { limit: 200 } })).entries.map((entry) => entry.agent);
+  const thirdPage = keysetCursor(ordered[99]!);
   let reject!: (error: Error) => void;
-  vi.spyOn(fake.paseo.agents, "list").mockImplementation((options) => options?.page?.cursor === "100"
+  vi.spyOn(fake.paseo.agents, "list").mockImplementation((options) => options?.page?.cursor === thirdPage
     ? new Promise((_resolve, fail) => { reject = fail; }) : list(options));
   let outcome: string | undefined;
   await act(async () => { void tasks.refresh().then((value) => { outcome = value; }); for (let i = 0; i < 40; i++) await Promise.resolve(); });
@@ -256,10 +261,17 @@ it("uses the refreshed normal-page cursor when a new search starts during refres
   query = "first";
   await act(async () => { tree.update(<Probe />); for (let i = 0; i < 30; i++) await Promise.resolve(); });
   const list = fake.paseo.agents.list.bind(fake.paseo.agents);
+  const ordered = (await list({ filter: { statuses: ["idle", "closed"], includeBackground: true }, sort: [{ key: "updated_at", direction: "desc" }], page: { limit: 200 } })).entries.map((entry) => entry.agent);
+  // The refreshed first page says the next starts after the 51st task, one later than the old one.
+  const refreshedNext = keysetCursor(ordered[50]!);
   vi.spyOn(fake.paseo.agents, "list").mockImplementation(async (options) => {
     const result = await list(options);
     if (!options?.subscribe || !options.filter?.statuses?.includes("idle") || !result.subscription) return result;
-    const ready = result.subscription.ready.then((snapshot) => ({ ...snapshot, pageInfo: { ...snapshot.pageInfo, nextCursor: "51" } }));
+    // The SDK hands the same snapshot object to `ready` and to the observer, so change it in place.
+    const ready = result.subscription.ready.then((snapshot) => {
+      (snapshot as { pageInfo: typeof snapshot.pageInfo }).pageInfo = { ...snapshot.pageInfo, nextCursor: refreshedNext };
+      return snapshot;
+    });
     return { ...result, subscription: { ...result.subscription, ready } };
   });
   const release = fake.holdReady();
@@ -273,7 +285,8 @@ it("uses the refreshed normal-page cursor when a new search starts during refres
   await act(async () => { tree.update(<Probe />); });
   fake.calls.length = 0;
   await act(async () => { tasks.loadMoreDone(); for (let i = 0; i < 20; i++) await Promise.resolve(); });
-  expect(fake.calls.find((call) => call.method === "agents.list")?.input).toMatchObject({ page: { cursor: "101" } });
+  // The page reread from the refreshed cursor ends on the 101st task: the next page starts after it.
+  expect(fake.calls.find((call) => call.method === "agents.list")?.input).toMatchObject({ page: { cursor: keysetCursor(ordered[100]!) } });
   await act(async () => { tree.unmount(); });
 });
 
@@ -323,4 +336,146 @@ it("discards an in-flight page after cancellation, and resumes when requested", 
   await act(async () => { tree.update(<Probe />); for (let i = 0; i < 30; i++) await Promise.resolve(); });
   expect(tasks.lanes.done.cards).toHaveLength(80);
   await act(async () => { tree.unmount(); });
+});
+
+it("drops the search page of a host the host filter leaves out while it is read, and goes on once the host is picked again", async () => {
+  const OWN = { id: "own", label: "This Mac", local: true, online: true };
+  const STUDIO = { id: "studio", label: "Studio", local: false, online: true };
+  const own = createFakePaseo({ agents: [makeAgent({ id: "own-1", status: "idle", requiresAttention: false })] });
+  const studio = createFakePaseo({ agents: Array.from({ length: 160 }, (_, i) => makeAgent({ id: `studio-${i}`, status: "idle", requiresAttention: false })) });
+  let query = "";
+  let withStudio = true;
+  let studioTasks!: TasksHandle;
+  function Probe() {
+    const ownTasks = useTasks(own.paseo, { doneWindow: "all", includeDone: true });
+    studioTasks = useTasks(studio.paseo, { doneWindow: "all", includeDone: true });
+    // As the board routes: the calls are made again for each set of hosts (`useAllHostsBoard`), and read the newest parts.
+    const parts = withStudio ? [{ host: OWN, tasks: ownTasks }, { host: STUDIO, tasks: studioTasks }] : [{ host: OWN, tasks: ownTasks }];
+    // Each routing reads its own state, which only the routing in use keeps up to date.
+    const routing = React.useMemo(() => {
+      const state = { parts };
+      return { state, calls: hostCalls(() => state.parts) };
+    }, [withStudio]); // eslint-disable-line react-hooks/exhaustive-deps
+    routing.state.parts = parts;
+    useSearchHistory(mergeHosts(parts, routing.calls), query, true);
+    return null;
+  }
+  const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
+  let tree!: TestRenderer.ReactTestRenderer;
+  await act(async () => { tree = TestRenderer.create(<Probe />); await flush(); });
+  const before = studioTasks.lanes.done.cards.length;
+  expect(studioTasks.lanes.done.hasMore).toBe(true);
+  const release = studio.holdPages();
+  query = "find";
+  await act(async () => { tree.update(<Probe />); await flush(); });
+  // Studio's next page is on its way; then only the own host is picked.
+  withStudio = false;
+  await act(async () => { tree.update(<Probe />); await flush(); });
+  await act(async () => { release(); await flush(); });
+  expect(studioTasks.lanes.done.cards).toHaveLength(before);
+  expect(studioTasks.historyError ?? null).toBeNull();
+  // Picked again with the same query: Studio joins the search and reads on.
+  withStudio = true;
+  await act(async () => { tree.update(<Probe />); await flush(); });
+  expect(studioTasks.lanes.done.cards).toHaveLength(160);
+  // The query cleared: the pages the search read go back.
+  query = "";
+  await act(async () => { tree.update(<Probe />); await flush(); });
+  expect(studioTasks.lanes.done.cards).toHaveLength(before);
+  await act(async () => { tree.unmount(); });
+});
+
+it("keeps the page of the query on screen while a clearing render is still pending", async () => {
+  const loadMoreSearch = vi.fn();
+  const tasks = { ready: true, error: null, lanes: { done: { loading: false, hasMore: true } }, loadMoreSearch } as unknown as TasksHandle;
+  const never = new Promise<void>(() => {});
+  let setQuery!: (query: string) => void;
+  function Probe() {
+    const [query, set] = React.useState("first");
+    setQuery = set;
+    useSearchHistory(tasks, query, true);
+    // Clearing the query suspends before commit: React keeps the search on screen.
+    if (query === "") throw never;
+    return null;
+  }
+  let tree!: TestRenderer.ReactTestRenderer;
+  await act(async () => { tree = TestRenderer.create(<React.Suspense fallback={null}><Probe /></React.Suspense>, { unstable_isConcurrent: true } as never); });
+  expect(loadMoreSearch).toHaveBeenCalledOnce();
+  const alive = loadMoreSearch.mock.calls[0]![0] as () => boolean;
+  await act(async () => { React.startTransition(() => setQuery("")); });
+  expect(alive()).toBe(true);
+  await act(async () => { tree.unmount(); });
+});
+
+it("voids the page a board of one host asked before that host went offline, and pages again once it is back", async () => {
+  const loadMoreSearch = vi.fn();
+  const tasks = { ready: true, error: null, lanes: { done: { loading: false, hasMore: true } }, loadMoreSearch, beginHistorySearch: vi.fn(), endHistorySearch: vi.fn() } as unknown as TasksHandle;
+  function Probe({ online }: { online: boolean }) {
+    useSearchHistory(tasks, "needle", true, false, online);
+    return null;
+  }
+  let tree!: TestRenderer.ReactTestRenderer;
+  await act(async () => { tree = TestRenderer.create(<Probe online />); });
+  const asked = loadMoreSearch.mock.calls[0]![0] as () => boolean;
+  await act(async () => { tree.update(<Probe online={false} />); });
+  expect(asked()).toBe(false);
+  expect(loadMoreSearch).toHaveBeenCalledOnce();
+  await act(async () => { tree.update(<Probe online />); });
+  expect(loadMoreSearch).toHaveBeenCalledTimes(2);
+  expect((loadMoreSearch.mock.calls[1]![0] as () => boolean)()).toBe(true);
+  expect(tasks.endHistorySearch).not.toHaveBeenCalled();
+  await act(async () => { tree.unmount(); });
+});
+
+it("waits for the live store before paging a carried board", async () => {
+  const agents = Array.from({ length: 80 }, (_, i) => makeAgent({ id: `carry-${i}`, status: "idle" }));
+  const warm = createFakePaseo({ agents });
+  const fresh = createFakePaseo({ agents });
+  const release = fresh.holdReady();
+  const options = { doneWindow: "all", includeDone: true } as const;
+  let tasks!: TasksHandle;
+  function Board({ previous }: { previous: boolean }) {
+    const live = useTasks(previous ? warm.paseo : fresh.paseo, options);
+    tasks = useCarriedTasks("host-1", options, live);
+    useSearchHistory(tasks, previous ? "" : "find", true);
+    return null;
+  }
+  let tree!: TestRenderer.ReactTestRenderer;
+  try {
+    await act(async () => { tree = TestRenderer.create(<Board previous />); });
+    expect(tasks.lanes.done.hasMore).toBe(true);
+    await act(async () => { tree.update(<Board previous={false} />); });
+    expect(tasks.ready).toBe(true);
+    expect(tasks.historyBlocked).toBe(true);
+    expect(fresh.pageCalls()).toHaveLength(0);
+    await act(async () => { release(); });
+    expect(tasks.lanes.done.cards).toHaveLength(80);
+  } finally {
+    await act(async () => { tree.unmount(); });
+    forgetCarried();
+  }
+});
+
+it("reuses an in-flight search page across keystrokes", async () => {
+  const agents = Array.from({ length: 120 }, (_, i) => makeAgent({ id: `search-${i}`, status: "idle" }));
+  const fake = createFakePaseo({ agents });
+  const release = fake.holdPages();
+  let tasks!: TasksHandle;
+  function Board({ query }: { query: string }) {
+    tasks = useTasks(fake.paseo, { doneWindow: "all", includeDone: true });
+    useSearchHistory(tasks, query, true);
+    return null;
+  }
+  let tree!: TestRenderer.ReactTestRenderer;
+  try {
+    await act(async () => { tree = TestRenderer.create(<Board query="n" />); });
+    await act(async () => { tree.update(<Board query="ne" />); });
+    await act(async () => { tree.update(<Board query="needle" />); });
+    expect(fake.pageCalls()).toHaveLength(1);
+    await act(async () => { release(); });
+    expect(tasks.lanes.done.cards).toHaveLength(120);
+    expect(fake.pageCalls()).toHaveLength(2);
+  } finally {
+    await act(async () => { tree.unmount(); });
+  }
 });

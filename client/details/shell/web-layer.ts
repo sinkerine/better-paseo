@@ -4,10 +4,8 @@
  * inside the row on its own: a virtualized row's transform would make the row
  * its containing block (host facts §6); the top layer has the viewport.
  *
- * The layer is non-modal. Its stage lets the pointer through outside the
- * panel (`pointerEvents="box-none"`), so the timeline behind stays live and a
- * click on another row switches the panel to it; only the phone-width drawer
- * catches the pointer, on its scrim.
+ * The layer lets the pointer through outside the pane. Drawers and floating
+ * panels catch an outside press on the scrim inside their stage.
  */
 import { Platform } from "react-native";
 
@@ -59,6 +57,40 @@ export function bindDetailsLayer(node: unknown): () => void {
   };
 }
 
+/** Dismiss a work side panel after an outside click without taking that click from the timeline. */
+export function bindWorkOutsideClick(node: unknown, id: string, close: () => void): () => void {
+  if (Platform.OS !== "web") return () => {};
+  const layer = node as HTMLElement | null;
+  if (!layer) return () => {};
+  const doc = layer.ownerDocument;
+  let start: { x: number; y: number } | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const down = (event: PointerEvent) => {
+    start = event.button === 0 ? { x: event.clientX, y: event.clientY } : null;
+  };
+  const click = (event: MouseEvent) => {
+    const origin = start;
+    start = null;
+    if (event.button !== 0 || layer.getClientRects().length === 0 || layer.contains(event.target as Node)) return;
+    if (origin && Math.hypot(event.clientX - origin.x, event.clientY - origin.y) >= 4) return;
+    if (event.composedPath().some((item) => (item as Element).getAttribute?.("data-bcworkdetails") === id)) return;
+    if (event.composedPath().some((item) => {
+      const bar = item as HTMLElement & { bcSelectionSource?: () => Element | null };
+      const source = bar.bcSelectionSource?.();
+      return source !== null && source !== undefined && layer.contains(source);
+    })) return;
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(() => { timer = null; close(); }, 0);
+  };
+  doc.addEventListener("pointerdown", down, true);
+  doc.addEventListener("click", click, true);
+  return () => {
+    doc.removeEventListener("pointerdown", down, true);
+    doc.removeEventListener("click", click, true);
+    if (timer !== null) clearTimeout(timer);
+  };
+}
+
 /**
  * Keeps the window's title bar drag off `node`; returns what gives it back.
  * Paseo desktop sets `-webkit-app-region: initial !important` on everything
@@ -87,9 +119,10 @@ export function keepOffWindowDrag(node: unknown): () => void {
 export function layerTakesKey(node: unknown, event?: KeyboardEvent): boolean {
   const layer = node as HTMLElement | null;
   if (!layer || typeof layer.getClientRects !== "function" || layer.getClientRects().length === 0) return false;
-  if (event?.key !== "Escape") return true;
-  // The copy menu's own Escape closes the menu, not the panel.
+  if (event?.key !== "Escape" && event?.key !== "Backspace") return true;
+  // The copy menu's or fullscreen image viewer's own Escape closes that layer first.
   if (layer.querySelector?.('[data-testid="details-copy-menu"]')) return false;
+  if (layer.ownerDocument.querySelector?.('[data-testid="image-viewer-layer"]')) return false;
   return !previewOpenBesides(layer);
 }
 
@@ -100,10 +133,42 @@ export function nearestScroller(node: unknown): HTMLElement | null {
   const view = element?.ownerDocument.defaultView;
   while (element && view) {
     const overflow = view.getComputedStyle(element).overflowY;
-    if (/auto|scroll|overlay/.test(overflow) && element.scrollHeight > element.clientHeight) return element;
+    if (/auto|scroll|overlay/.test(overflow) && (element.matches('[data-testid="agent-chat-scroll"]') || element.scrollHeight > element.clientHeight)) return element;
     element = element.parentElement;
   }
   return null;
+}
+
+/** Reserve the same space for the timeline, composer and its tracks without resizing the scroll viewport. */
+export function bindTimelineSpace(node: unknown): { setWidth(width: number): void; release(): void } {
+  const scroller = nearestScroller(node);
+  const content = scroller?.matches('[data-testid="agent-chat-scroll"]') ? scroller.firstElementChild as HTMLElement | null : null;
+  if (!content) return { setWidth() {}, release() {} };
+
+  // Paseo keeps inactive tabs mounted. Only the visible lanes of this pane share the preview.
+  const scope = '[data-testid^="workspace-pane-"], [data-testid="detail-chat"]';
+  const pane = content.closest(scope);
+  const lanes = Array.from(pane?.querySelectorAll<HTMLElement>('[data-chat-rail-lane="true"]') ?? [])
+    .filter((lane) => !content.contains(lane) && lane.closest(scope) === pane && lane.getClientRects().length > 0);
+  const padding = content.ownerDocument.defaultView!.getComputedStyle(content).paddingRight;
+  const targets = [content, ...lanes].map(({ style }) => ({
+    style, original: style.getPropertyValue("padding-right"), priority: style.getPropertyPriority("padding-right"),
+  }));
+  return {
+    setWidth(width) {
+      // The host's outline rule sets the lanes' padding with !important.
+      const right = `calc(${padding} + ${width}px)`;
+      for (const { style, priority } of targets) {
+        style.setProperty("padding-right", right, style === content.style ? priority : "important");
+      }
+    },
+    release() {
+      for (const { style, original, priority } of targets) {
+        if (original) style.setProperty("padding-right", original, priority);
+        else style.removeProperty("padding-right");
+      }
+    },
+  };
 }
 
 /** The host's constrained content column above this row, within its own scroller. */

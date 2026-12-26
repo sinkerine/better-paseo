@@ -26,7 +26,9 @@ function resolve<T>(value: T | ((state: { pressed: boolean; hovered: boolean }) 
 
 export const View = host("View");
 export const Text = host("Text");
-export const Image = host("Image");
+// `Image.prefetch` as React Native has it; tests have no network, so nothing
+// loads unless a test stubs it.
+export const Image = Object.assign(host("Image"), { prefetch: async (_uri: string): Promise<boolean> => false });
 export const ScrollView = host("ScrollView");
 export const TextInput = host("TextInput");
 export const SafeAreaView = host("SafeAreaView");
@@ -40,10 +42,6 @@ export function Modal(props: Props) {
 }
 
 export const StatusBar = { currentHeight: 0 };
-export const AppState = {
-  currentState: "active",
-  addEventListener: () => ({ remove: () => {} }),
-};
 /** The handlers land on the view as props, so a test can drive a drag by calling them. */
 export const PanResponder = {
   create: (config: Record<string, unknown>) => ({ panHandlers: { ...config } }),
@@ -88,6 +86,9 @@ export const Platform = {
   get OS() {
     return os();
   },
+  get isPad() {
+    return (globalThis as { __rnMockIsPad?: boolean }).__rnMockIsPad ?? false;
+  },
   select<T>(choices: Record<string, T>): T | undefined {
     const key = os();
     if (key in choices) return choices[key];
@@ -96,8 +97,9 @@ export const Platform = {
   },
 };
 
-function makeValue(initial: number) {
+function makeValue(initial: number, config?: { useNativeDriver?: boolean } | null) {
   let value = initial;
+  const native = config?.useNativeDriver === true;
   return {
     setValue(next: number) {
       value = next;
@@ -115,6 +117,9 @@ function makeValue(initial: number) {
     get __value() {
       return value;
     },
+    get __native() {
+      return native;
+    },
   };
 }
 
@@ -127,9 +132,9 @@ export const Animated = {
   View: host("Animated.View"),
   Text: host("Animated.Text"),
   ScrollView: host("Animated.ScrollView"),
-  Value: function AnimatedValue(this: unknown, initial: number) {
-    return makeValue(initial);
-  } as unknown as new (initial: number) => ReturnType<typeof makeValue>,
+  Value: function AnimatedValue(this: unknown, initial: number, config?: { useNativeDriver?: boolean } | null) {
+    return makeValue(initial, config);
+  } as unknown as new (initial: number, config?: { useNativeDriver?: boolean } | null) => ReturnType<typeof makeValue>,
   timing: () => idleAnimation,
   spring: () => idleAnimation,
   loop: () => idleAnimation,

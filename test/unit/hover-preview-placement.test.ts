@@ -1,23 +1,97 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("react-native", () => import("./helpers/rn-mock"));
-import { bindPreviewPointer, dropSelectionIn, linesFit, openPreviewLayer, openToolbarDetailsLayer, PREVIEW_GROW, scrollsWithin } from "../../client/web";
+import { bindPreviewPointer, dropSelectionIn, linesFit, openOptionExpansion, optionTextClipped, openPreviewLayer, openToolbarDetailsLayer, pinTooltipLayer, PREVIEW_GROW, scrollsWithin } from "../../client/web";
 import { DESKTOP_OVERLAY } from "../../client/ui/tokens/motion";
 
 /** The system's reduce-motion setting and the anchor row's top, for the next `layer`. */
 let reduceMotion = false;
 let anchorTop = 100;
+/** How tall the panel is drawn, for the next `layer` and as its content changes. */
+let panelHeight = 360;
 beforeEach(() => { (globalThis as { __rnMockOS?: string }).__rnMockOS = "web"; });
 afterEach(() => {
   delete (globalThis as { __rnMockOS?: string }).__rnMockOS;
   reduceMotion = false;
   anchorTop = 100;
+  panelHeight = 360;
 });
 
 /** A node under the panel, in the timeline. */
 const OUTSIDE = { nodeType: 1 };
 
+describe("question option expansion", () => {
+  it.each([false, true])("animates from the option bounds and respects the viewport (reduced motion: %s)", (reduced) => {
+    let frame: () => void = () => {};
+    let resize: () => void = () => {};
+    const view = {
+      innerWidth: 400,
+      addEventListener: vi.fn((name: string, callback: () => void) => { if (name === "resize") resize = callback; }),
+      removeEventListener: vi.fn(),
+      requestAnimationFrame: vi.fn((callback: () => void) => { frame = callback; return 1; }),
+      cancelAnimationFrame: vi.fn(),
+    };
+    const label = { clientWidth: 80, scrollWidth: 200, parentElement: { getBoundingClientRect: () => ({ left: 270, top: 80, width: 100, height: 26 }) } };
+    const panel = { ownerDocument: { defaultView: view }, style: {} as Record<string, string>, setAttribute: vi.fn(), showPopover: vi.fn(), hidePopover: vi.fn(), getBoundingClientRect: vi.fn() };
+    expect(optionTextClipped(label)).toBe(true);
+    const layer = openOptionExpansion(label, panel, reduced);
+    expect(panel.style).toMatchObject({ width: "100px", left: "270px", top: "80px", height: "26px", transition: reduced ? "none" : "width 160ms ease-out, left 160ms ease-out" });
+    layer.setExpanded(true);
+    frame();
+    expect(panel.style).toMatchObject({ width: "221px", left: "171px" });
+    view.innerWidth = 300;
+    resize();
+    expect(panel.style.left).toBe("71px");
+    layer.setExpanded(false);
+    frame();
+    expect(panel.style.width).toBe("100px");
+    layer.close();
+    expect(panel.hidePopover).toHaveBeenCalledOnce();
+    expect(view.removeEventListener).toHaveBeenCalledTimes(2);
+    label.clientWidth = 200;
+    expect(optionTextClipped(label)).toBe(false);
+  });
+});
+
 describe("toolbar layer window edges", () => {
+  it.each([
+    [98, 244, 70, 170], [145, 244, 117, 170],
+    [14, 30, 8, 42], [790, 590, 630, 516],
+  ])("pins the avatar to pointer %i,%i independent of inline flow", (x, y, left, top) => {
+    const view = { innerWidth: 800, innerHeight: 600, addEventListener: vi.fn(), removeEventListener: vi.fn(),
+      ResizeObserver: class { observe() {} disconnect() {} } };
+    const panel = { ownerDocument: { defaultView: view }, style: {}, getAttribute: () => null,
+      setAttribute: vi.fn(), removeAttribute: vi.fn(), showPopover: vi.fn(), hidePopover: vi.fn(), matches: () => true,
+      getBoundingClientRect: () => ({ left: 157, width: 162, height: 62 }) };
+    const anchor = { getBoundingClientRect: () => ({ left: 90, top: 232, bottom: 254 }) };
+    const release = openToolbarDetailsLayer(panel, anchor, "above", undefined, undefined, { x, y, offsetX: 28, gap: 12 });
+    expect(panel.style).toMatchObject({ left: `${left}px`, top: `${top}px` });
+    release();
+  });
+
+  it.each([262, 322, 382])("matches a %s px task card and follows its resize", (width) => {
+    let resize!: () => void;
+    let cardWidth = width;
+    const observe = vi.fn();
+    const view = { innerWidth: 1200, innerHeight: 600, addEventListener: vi.fn(), removeEventListener: vi.fn(), ResizeObserver: class {
+      constructor(callback: () => void) { resize = callback; }
+      observe = observe;
+      disconnect() {}
+    } };
+    const panel = { ownerDocument: { defaultView: view }, style: {} as Record<string, string>, getAttribute: () => null,
+      setAttribute: vi.fn(), removeAttribute: vi.fn(), showPopover: vi.fn(), hidePopover: vi.fn(), matches: () => true,
+      getBoundingClientRect() { return { left: 120, width: Number.parseFloat(this.style.width ?? "") || 200, height: 100 }; } };
+    const anchor = { getBoundingClientRect: () => ({ left: 120, top: 100, bottom: 140 }) };
+    const card = { getBoundingClientRect: () => ({ left: 100, width: cardWidth }) };
+    const release = openToolbarDetailsLayer(panel, anchor, "below", card);
+    expect(panel.style.width).toBe(`${width}px`);
+    expect(panel.style.left).toBe("100px");
+    expect(observe).toHaveBeenCalledWith(card);
+    cardWidth = width + 20;
+    resize();
+    expect(panel.style.width).toBe(`${width + 20}px`);
+    release();
+  });
   it.each([
     { left: 0, top: 0, expectedLeft: "8px", expectedTop: "40px" },
     { left: 780, top: 0, expectedLeft: "492px", expectedTop: "40px" },
@@ -32,6 +106,49 @@ describe("toolbar layer window edges", () => {
     const release = openToolbarDetailsLayer(panel, anchor, "below");
     expect(panel.style.left).toBe(expectedLeft);
     expect(panel.style.top).toBe(expectedTop);
+    release();
+  });
+  it("reports placement changes when the window no longer fits below the anchor", () => {
+    let reposition!: () => void;
+    let top = 100;
+    const view = { innerWidth: 800, innerHeight: 600, addEventListener: vi.fn(), removeEventListener: vi.fn(), ResizeObserver: class {
+      constructor(callback: () => void) { reposition = callback; }
+      observe() {}
+      disconnect() {}
+    } };
+    const panel = { ownerDocument: { defaultView: view }, style: {} as Record<string, string>, getAttribute: () => null,
+      setAttribute: vi.fn(), removeAttribute: vi.fn(), showPopover: vi.fn(), hidePopover: vi.fn(), matches: () => true,
+      getBoundingClientRect: () => ({ left: 0, width: 300, height: 100 }) };
+    const anchor = { getBoundingClientRect: () => ({ left: 0, top, bottom: top + 40 }) };
+    const onPlacement = vi.fn();
+    const release = openToolbarDetailsLayer(panel, anchor, "below", undefined, onPlacement);
+    expect(onPlacement).toHaveBeenLastCalledWith("below");
+    top = 570;
+    reposition();
+    expect(panel.style.top).toBe("470px");
+    expect(onPlacement).toHaveBeenLastCalledWith("above");
+    top = 0;
+    reposition();
+    expect(panel.style.top).toBe("40px");
+    expect(onPlacement).toHaveBeenLastCalledWith("below");
+    release();
+  });
+  it("caps toolbar details layer maxHeight to the viewport height", () => {
+    let resize!: () => void;
+    const view = { innerWidth: 800, innerHeight: 240, addEventListener: vi.fn(), removeEventListener: vi.fn(), ResizeObserver: class {
+      constructor(callback: () => void) { resize = callback; }
+      observe() {}
+      disconnect() {}
+    } };
+    const panel = { ownerDocument: { defaultView: view }, style: {} as Record<string, string>, getAttribute: () => null,
+      setAttribute: vi.fn(), removeAttribute: vi.fn(), showPopover: vi.fn(), hidePopover: vi.fn(), matches: () => true,
+      getBoundingClientRect: () => ({ left: 0, width: 300, height: 100 }) };
+    const anchor = { getBoundingClientRect: () => ({ left: 0, top: 20, bottom: 50 }) };
+    const release = openToolbarDetailsLayer(panel, anchor, "below");
+    expect(panel.style.maxHeight).toBe("224px");
+    view.innerHeight = 180;
+    resize();
+    expect(panel.style.maxHeight).toBe("164px");
     release();
   });
 });
@@ -70,7 +187,7 @@ function layer(contentLeft: number, contentWidth: number, viewportWidth = 1600, 
   const content = { getBoundingClientRect: () => ({ left: contentLeft, right: contentLeft + contentWidth }) };
   const viewport = { top: 64, bottom: 800 };
   const anchor = {
-    closest: vi.fn((selector: string) => selector === "[data-window-content]"
+    closest: vi.fn((selector: string): typeof content | { getBoundingClientRect: () => typeof viewport } | null => selector.includes("[data-window-content]")
       ? { getBoundingClientRect: () => viewport } : content),
     getBoundingClientRect: () => ({ left: contentLeft - 8, right: contentLeft - 8 + anchorWidth, top: anchorTop, bottom: anchorTop + 26 }),
   };
@@ -78,8 +195,9 @@ function layer(contentLeft: number, contentWidth: number, viewportWidth = 1600, 
     style: {} as Record<string, string>, scrollHeight: 1200,
     ownerDocument: { defaultView: view, addEventListener: vi.fn(), removeEventListener: vi.fn() },
     setAttribute: vi.fn(), showPopover: vi.fn(), hidePopover: vi.fn(), contains: (node: unknown) => node !== OUTSIDE,
+    addEventListener: vi.fn(), removeEventListener: vi.fn(),
     querySelector: vi.fn((selector: string) => selector.includes("hover-preview-body") ? body : closeButton),
-    getBoundingClientRect: (): Record<string, number> => ({ left: contentLeft, top: anchorTop + 32, width: contentWidth, height: 360 }),
+    getBoundingClientRect: (): Record<string, number> => ({ left: contentLeft, top: anchorTop + 32, width: contentWidth, height: panelHeight }),
     animate: vi.fn(),
   };
   const close = vi.fn();
@@ -87,6 +205,44 @@ function layer(contentLeft: number, contentWidth: number, viewportWidth = 1600, 
   return { panel, anchor, view, viewport, body, closeButton, close, release,
     resize: () => resized(), mutate: () => mutated(), disconnectResize, disconnectMutation };
 }
+
+describe("pinTooltipLayer", () => {
+  it("keeps a name tooltip on the top layer and follows its button", () => {
+    const view = { addEventListener: vi.fn(), removeEventListener: vi.fn() };
+    let top = 40;
+    const panel = {
+      ownerDocument: { defaultView: view },
+      style: { cssText: "top: 100%;" } as { cssText: string } & Record<string, string>,
+      getAttribute: () => null,
+      setAttribute: vi.fn(),
+      removeAttribute: vi.fn(),
+      showPopover: vi.fn(),
+      hidePopover: vi.fn(),
+      matches: () => true,
+      getBoundingClientRect: () => ({ left: 200, top, width: 240, height: 26 }),
+    };
+    const anchor = { getBoundingClientRect: () => ({ left: 400, top: top - 28, bottom: top - 4 }) };
+    const release = pinTooltipLayer(panel, anchor);
+    expect(panel.showPopover).toHaveBeenCalledOnce();
+    expect(panel.style.position).toBe("fixed");
+    expect(panel.style.left).toBe("200px");
+    expect(panel.style.top).toBe("40px");
+    top = 80;
+    const onScroll = view.addEventListener.mock.calls.find((call) => call[0] === "scroll")?.[1] as () => void;
+    onScroll();
+    expect(panel.style.top).toBe("80px");
+    release();
+    expect(panel.hidePopover).toHaveBeenCalledOnce();
+    expect(panel.style.cssText).toBe("top: 100%;");
+  });
+
+  it("leaves the tooltip where it was drawn when the page cannot open a popover", () => {
+    const panel = { style: { cssText: "top: 100%;" }, getBoundingClientRect: () => ({ left: 0, top: 0, width: 10, height: 10 }) };
+    expect(pinTooltipLayer(panel, { getBoundingClientRect: () => ({ left: 0, top: 0 }) })).toBeTypeOf("function");
+    expect(panel.style.cssText).toBe("top: 100%;");
+    expect(pinTooltipLayer(null, null)()).toBeUndefined();
+  });
+});
 
 describe("hover preview content bounds", () => {
   it.each([24, 716])("uses the whole content column for a %s px anchor", (anchorWidth) => {
@@ -202,6 +358,42 @@ describe("hover preview and timeline scrolls", () => {
   });
 });
 
+describe("hover preview above its row", () => {
+  it("keeps its top under the pointer while its content changes height", () => {
+    anchorTop = 800;
+    const { panel, resize, release } = layer(200, 700);
+    expect(panel.style.top).toBe("434px");
+    listener(panel, "mouseenter")({});
+    // A translation shortens the text: the panel keeps its top, so the
+    // toolbar stays under the pointer and the pointer stays in the panel.
+    panelHeight = 120;
+    resize();
+    expect(panel.style.top).toBe("434px");
+    expect(panel.style.maxHeight).toBe("360px");
+    // Longer text runs down to the row and scrolls there.
+    panelHeight = 600;
+    resize();
+    expect(panel.style.top).toBe("434px");
+    expect(panel.style.maxHeight).toBe("360px");
+    // Once the pointer has left, it hangs from its row again.
+    panelHeight = 120;
+    listener(panel, "mouseleave")({});
+    expect(panel.style.top).toBe("674px");
+    release();
+    expect(panel.removeEventListener).toHaveBeenCalledWith("mouseenter", expect.any(Function));
+    expect(panel.removeEventListener).toHaveBeenCalledWith("mouseleave", expect.any(Function));
+  });
+
+  it("follows its row as before while the pointer is elsewhere", () => {
+    anchorTop = 800;
+    const { panel, resize, release } = layer(200, 700);
+    panelHeight = 120;
+    resize();
+    expect(panel.style.top).toBe("674px");
+    release();
+  });
+});
+
 describe("hover preview entrance", () => {
   it("fades in on the compositor, sliding down from a row above it", () => {
     const { panel, view, release } = layer(200, 700);
@@ -235,6 +427,70 @@ describe("hover preview entrance", () => {
 });
 
 describe("maximizing a hover preview", () => {
+  it.each([true, false])("maximizes without a window marker (plugin root present: %s)", (root) => {
+    const { panel, anchor, close, release } = layer(200, 700);
+    release();
+    const content = anchor.closest("[data-bcroot]");
+    anchor.closest.mockImplementation((selector) => selector === "[data-bcroot]" && root ? content : null);
+    const dispose = openPreviewLayer(panel, anchor, close, { maximized: true });
+    expect(panel.style.top).toBe("24px");
+    expect(panel.style.height).toBe("852px");
+    expect(panel.style.left).toBe(root ? "200px" : "8px");
+    expect(panel.style.width).toBe(root ? "700px" : "1584px");
+    dispose();
+    expect(panel.hidePopover).toHaveBeenCalledTimes(2);
+  });
+
+  it("stays inside an embedded detail-chat container when maximized", () => {
+    const { panel, anchor, close, release } = layer(1080, 480);
+    release();
+    const content = anchor.closest("[data-bcroot]");
+    const detailChat = { matches: (selector: string) => selector === '[data-testid="detail-chat"]', getBoundingClientRect: () => ({ top: 152, bottom: 780 }) };
+    anchor.closest.mockImplementation((selector) => {
+      if (selector === "[data-bcroot]") return content;
+      if (selector === '[data-testid="detail-chat"], [data-window-content]') return detailChat;
+      return null;
+    });
+    const dispose = openPreviewLayer(panel, anchor, close, { maximized: true });
+    expect(panel.style.top).toBe("168px");
+    expect(panel.style.height).toBe("596px");
+    expect(panel.style.left).toBe("1080px");
+    expect(panel.style.width).toBe("480px");
+    dispose();
+  });
+
+  it("bounds non-maximized hover preview inside an embedded detail-chat container", () => {
+    anchorTop = 650;
+    const { panel, anchor, close, release } = layer(1080, 480);
+    release();
+    const content = anchor.closest("[data-bcroot]");
+    const detailChat = { matches: (selector: string) => selector === '[data-testid="detail-chat"]', getBoundingClientRect: () => ({ top: 152, bottom: 700 }) };
+    anchor.closest.mockImplementation((selector) => {
+      if (selector === "[data-bcroot]") return content;
+      if (selector === '[data-testid="detail-chat"], [data-window-content]') return detailChat;
+      return null;
+    });
+    const dispose = openPreviewLayer(panel, anchor, close);
+    // Below only has 700 - 676 - 6 = 18px; above has 650 - 152 - 6 = 492px -> opens above and stays inside [152, 700].
+    expect(Number.parseFloat(panel.style.top!)).toBeGreaterThanOrEqual(152);
+    expect(panel.style.maxHeight).toBe("360px");
+    dispose();
+
+    // Very short embedded container: maxHeight must stay within available room inside detail-chat.
+    anchorTop = 260;
+    const shortChat = { matches: (selector: string) => selector === '[data-testid="detail-chat"]', getBoundingClientRect: () => ({ top: 200, bottom: 380 }) };
+    anchor.closest.mockImplementation((selector) => {
+      if (selector === "[data-bcroot]") return content;
+      if (selector === '[data-testid="detail-chat"], [data-window-content]') return shortChat;
+      return null;
+    });
+    const disposeShort = openPreviewLayer(panel, anchor, close);
+    // Below has 380 - 286 - 6 = 88px; above has 260 - 200 - 6 = 54px -> opens below capped at 88px.
+    expect(panel.style.top).toBe("292px");
+    expect(panel.style.maxHeight).toBe("88px");
+    disposeShort();
+  });
+
   /** Hovers, then maximizes the same panel, as the preview's re-render does. */
   function maximize() {
     const hover = layer(200, 700);
@@ -435,7 +691,7 @@ describe("moving and resizing a hover preview", () => {
     const content = { getBoundingClientRect: () => ({ left: 200, right: 900 }) };
     const viewport = { getBoundingClientRect: () => ({ top: 64, bottom: 800, left: 0, right: 1600 }) };
     const anchor = {
-      closest: vi.fn((selector: string) => selector === "[data-window-content]" ? viewport : content),
+      closest: vi.fn((selector: string) => selector.includes("[data-window-content]") ? viewport : content),
       getBoundingClientRect: () => ({ left: 192, right: 216, top: 100, bottom: 126 }),
     };
     const panel = Object.assign(panelEvents, {

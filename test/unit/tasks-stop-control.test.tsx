@@ -1,3 +1,4 @@
+vi.mock("../../client/state/home-directory", () => ({ useHomeDirectory: () => undefined }));
 import { afterEach, describe, expect, it, vi } from "vitest";
 import React from "react";
 import TestRenderer, { act, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
@@ -6,7 +7,7 @@ vi.hoisted(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 });
 vi.mock("react-native", async () => import("./helpers/rn-mock"));
-vi.mock("@getpaseo/plugin/client/react-native", async () => {
+vi.mock("@getpaseo/plugin/client/ui", async () => {
   const react = await import("react");
   return {
     Icon: (props: Record<string, unknown>) => react.createElement("Icon", props),
@@ -90,7 +91,7 @@ describe("split Stop button", () => {
     expect(flat(outline)).toMatchObject({ position: "absolute", top: 0, bottom: 0, left: 0, right: 0, borderRadius: 7 });
     expect(flat(outline)).toMatchObject(os === "web"
       ? { borderWidth: 0, boxShadow: `inset 0 0 0 0.5px ${THEME.colors.statusDanger}` }
-      : { borderWidth: 0.5, borderColor: THEME.colors.statusDanger });
+      : { borderWidth: StyleSheet.hairlineWidth, borderColor: THEME.colors.statusDanger });
     for (const label of ["Stop", "Stop options"]) {
       const style = flat(button(root, label));
       // No adjoining native borders, per-side colours or negative overlap.
@@ -147,7 +148,8 @@ describe("split Stop button", () => {
     const root = await render();
     await act(async () => button(root, "Stop options").props.onPress());
     await act(async () => root.find((node) => (node.type as unknown) === "Modal").props.onShow());
-    expect(flat(host(root, "task-card-stop-menu-anchor"))).toMatchObject({ left: 8, top: 184, opacity: 1 });
+    // Two 30 pt rows inside 4 pt insets: the menu sits that far above its button.
+    expect(flat(host(root, "task-card-stop-menu-anchor"))).toMatchObject({ left: 8, top: 200, opacity: 1 });
   });
 
   it("keeps the web menu inside its trigger boundary without a modal backdrop", async () => {
@@ -178,7 +180,7 @@ describe("split Stop button", () => {
 
   it("keeps the ordinary Stop button's outline when there are no children", async () => {
     const root = await render({ card: { ...CARD, children: [] } });
-    expect(flat(button(root, "Stop"))).toMatchObject({ borderWidth: 0.5, borderColor: THEME.colors.statusDanger });
+    expect(flat(button(root, "Stop"))).toMatchObject({ borderWidth: StyleSheet.hairlineWidth, borderColor: THEME.colors.statusDanger });
     expect(root.findAll((node) => typeof node.type === "string" && node.props.testID === "task-card-stop-divider")).toHaveLength(0);
   });
 
@@ -190,7 +192,7 @@ describe("split Stop button", () => {
     (globalThis as { __rnMockOS?: string }).__rnMockOS = "android";
     const root = await render({ card: { ...CARD, ...before } });
     const single = flat(button(root, label));
-    expect(single.borderWidth).toBe(0.5);
+    expect(single.borderWidth).toBe(StyleSheet.hairlineWidth);
     await act(async () => renderer!.update(<TaskCardView {...(renderer!.root.findByType(TaskCardView).props as TaskCardViewProps)} card={CARD} />));
     expect(host(root, "task-card-stop-divider")).toBeTruthy();
     const split = flat(button(root, "Stop"));

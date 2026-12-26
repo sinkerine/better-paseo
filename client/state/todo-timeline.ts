@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { Platform } from "react-native";
 import { viewBox, type ViewBox } from "../timeline-order";
+import { hostStacksRows } from "../host-row-gap";
 
 /**
  * One checklist per update, not one per change.
@@ -205,29 +206,41 @@ function siblingCount(agentId: string, self: Entry): number {
 }
 
 /**
- * `EmptyGapTakeBack` for `self`, which already takes `takenAbove` above it:
- * that margin moved it up, so its own top is read back where it was. A sibling
- * in another column (a second pane) or with no size (a hidden pane) is not
- * beside it.
+ * A second mount of this conversation can put the same update in the same
+ * column at another scroll position. Only a contiguous run of zero-height
+ * slots one host gap apart belongs to this row. A stacking host has none.
  */
-function measureEmptyGaps(agentId: string, self: Entry, takenAbove: number): EmptyGapTakeBack {
+function adjacentGaps(distances: number[]): number {
+  let total = 0;
+  for (const distance of distances.sort((a, b) => a - b)) {
+    if (Math.abs(distance - total - HOST_ITEM_GAP) <= 1) total += HOST_ITEM_GAP;
+  }
+  return total;
+}
+
+function measureEmptyGaps(agentId: string, self: Entry, taken: EmptyGapTakeBack, reserved: number): EmptyGapTakeBack {
   const own = self.measure?.() ?? null;
-  if (!own) return NO_TAKE_BACK;
-  const top = own.top + takenAbove;
-  let above = 0;
-  let below = 0;
+  if (!own || hostStacksRows()) return NO_TAKE_BACK;
+  // Measure from the wrapper edges: the top margin moved the drawing item
+  // up, and both bottom margins pulled the slots below it up.
+  const top = own.top + taken.above;
+  const bottom = own.top + own.height - taken.below - reserved;
+  const above: number[] = [];
+  const below: number[] = [];
   for (const other of agents.get(agentId)?.mounted ?? []) {
     if (other === self || other.at !== self.at || other.key !== self.key) continue;
     const box = other.measure?.() ?? null;
-    if (!box || Math.abs(box.left - own.left) > 1 || Math.abs(box.width - own.width) > 1) continue;
-    if (box.top < top) above++;
-    else below++;
+    if (!box || box.height !== 0 || Math.abs(box.left - own.left) > 1 || Math.abs(box.width - own.width) > 1) continue;
+    if (box.top < top) above.push(top - box.top);
+    else below.push(box.top - bottom);
   }
   // Unmounting a sibling does not remove its cached cell from a virtual list.
   // Giving its gap back resized this row, which could bring the sibling into
   // the window again and repeat forever through the host's resizeItem.
-  const takeBelow = Math.min(Math.max(below * HOST_ITEM_GAP, self.emptyGaps?.below ?? 0), own.height);
-  const takeAbove = Math.min(Math.max(above * HOST_ITEM_GAP, self.emptyGaps?.above ?? 0), own.height - takeBelow);
+  // The item's own take-back (`reserved`) comes out of the same height.
+  const room = Math.max(0, own.height - reserved);
+  const takeBelow = Math.min(Math.max(adjacentGaps(below), self.emptyGaps?.below ?? 0), room);
+  const takeAbove = Math.min(Math.max(adjacentGaps(above), self.emptyGaps?.above ?? 0), room - takeBelow);
   self.emptyGaps = takeAbove === 0 && takeBelow === 0 ? NO_TAKE_BACK : { above: takeAbove, below: takeBelow };
   return self.emptyGaps;
 }
@@ -283,7 +296,8 @@ export function useMatchingTodo(agentId: string, at: number, items: readonly Tod
  * Records this todo item while it is mounted and says how it draws. `previous`
  * is the list of the update before it, null when none is known. `view` is the
  * item's root; `emptyGaps` is what a drawing item takes back for its empty
- * siblings, read again by `measureEmptyGaps` as the root lays out.
+ * siblings, read again by `measureEmptyGaps` as the root lays out, out of the
+ * height left after the item's own take-back (`reserved`).
  */
 export function useTodoTimeline(
   agentId: string,
@@ -291,6 +305,7 @@ export function useTodoTimeline(
   items: readonly TodoTask[],
   view?: RefObject<unknown>,
   order?: number,
+  reserved = 0,
 ): {
   role: TodoRole;
   previous: readonly TodoTask[] | null;
@@ -340,12 +355,12 @@ export function useTodoTimeline(
 
   // Before paint, so the blank space never shows for a frame.
   const [emptyGaps, setEmptyGaps] = useState(NO_TAKE_BACK);
-  const takenAbove = useRef(0);
-  takenAbove.current = emptyGaps.above;
+  const taken = useRef(NO_TAKE_BACK);
+  taken.current = emptyGaps;
   const measure = useCallback(() => {
-    const next = role === "hidden" ? NO_TAKE_BACK : measureEmptyGaps(agentId, entry, takenAbove.current);
+    const next = role === "hidden" ? NO_TAKE_BACK : measureEmptyGaps(agentId, entry, taken.current, reserved);
     setEmptyGaps((prev) => (prev.above === next.above && prev.below === next.below ? prev : next));
-  }, [agentId, entry, role, siblings, at, key]);
+  }, [agentId, entry, role, siblings, at, key, reserved]);
   useLayoutEffect(measure, [measure]);
   return { role, previous, emptyGaps, measureEmptyGaps: measure };
 }

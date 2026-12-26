@@ -1,6 +1,8 @@
+import { useHomeDirectory } from "../../state/home-directory";
+import { UPDATE_INDICATOR_COLOR } from "../../ui/update-indicator";
 import React, { memo, useCallback, useContext, useEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { Animated, Platform, Pressable, View, useWindowDimensions, type LayoutChangeEvent, type TextInput as NativeTextInput } from "react-native";
-import { Icon } from "@getpaseo/plugin/client/react-native";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { LANE_WIDTHS } from "../../../shared/tasks-settings";
 import { TaskText as Text, HOST_FONT as F, HOST_LINE, TASK_MONO, useTasksFontScale, taskControlHeight } from "../typography";
@@ -10,18 +12,20 @@ import { CornerBadge, HoverPressable, RollingTotal, WindowSegments, RoundButton,
 import { HAIRLINE, MOTION } from "./board-style";
 import { FILTER_ICONS, activeChips, clearedParams, emptyGroupsIcon, groupChips, isChipGroup, shownFilterOptions, toggleProject, type ActiveChip, type ChipGroup, type ChipGroupKind, type FilterOptions } from "./filter-options";
 import { iconlessProjects, useRequestProjectIcons } from "./project-icons";
-import { activeFilterCount, resolveBoardParams, toggleItem } from "./params";
+import { activeFilterCount, canonicalizeLabels, resolveBoardParams, toggleItem, toggleLabelItem } from "./params";
 import { sortLabel } from "./strings";
 import { PROJECT_MENU_WIDTH, agentMenuSections, chipGroupMenuSections, hostMenuSections, labelMenuSections, laneWidthMenuSections, projectMenuSections, sortMenuSections, workspaceMenuSections } from "./board-menus";
-import { CascadeMenu, MenuBoundsContext } from "./menu";
-import { MENU_EDGE, menuWidth, type MenuSection } from "./menu-model";
+import { CascadeMenu, MenuBoundsContext } from "../../ui/menu/cascade-menu";
+import { MENU_EDGE, menuWidth, type MenuItem, type MenuSection } from "../../ui/menu/menu-model";
 import { LABEL_GAP, nextBarLayout, type BarBoxes, type BarLayout, type Box } from "./label-fit";
 import type { BoardController } from "./use-board";
+import { AutoCollapseMark } from "./auto-collapse-mark";
 import { LaneWidthMark } from "./lane-width-mark";
 import { useReducedMotion } from "../../ui/use-reduced-motion";
 import { useSwitchSpace } from "../../ui/use-switch-space";
 import { liftStyle, scaleStyle, surfaceLift } from "../cards/surface-lift";
 import { usePressCue } from "../cards/action-pressable";
+import { hoverFill } from "../hover-fill";
 import { FullConversationSwitch, SearchInput } from "./search-loading";
 import { SearchCoverageItems } from "./search-coverage";
 import { tasksSettingsOpener } from "./enabled";
@@ -31,8 +35,9 @@ import { SETTINGS_STRINGS } from "../../i18n/settings-page-strings";
 import { useTasksLanguage } from "../i18n";
 import { TASK_TOOLBAR_METRICS } from "../toolbar-metrics";
 import { LANES } from "./navigation";
+import { hostOwnsNavigation } from "./navigation-shortcuts";
 
-export type FilterMenu = "host" | "project" | "workspace" | "agent" | "label" | "sort" | "laneWidth" | `chips:${ChipGroupKind}`;
+export type FilterMenu = "project" | "workspace" | "host" | "agent" | "label" | "sort" | "laneWidth" | `chips:${ChipGroupKind}`;
 
 /** Toolbar labels follow the host base size on every platform. */
 const toolbarFontSize = () => F.base;
@@ -88,7 +93,7 @@ function MoreActions({ board, theme, items, updateAvailable }: { board: BoardCon
       tip={busy ? `${board.strings.refreshTasks} (⌥R)` : board.strings.more}
       testID="desktop-toolbar-more"
     />
-    {updateAvailable ? <View testID="desktop-more-update-dot" pointerEvents="none" style={{ position: "absolute", top: 0, right: 0, width: 7, height: 7, borderRadius: 4, backgroundColor: taskTokens(theme).danger }} /> : null}
+    {updateAvailable ? <View testID="desktop-more-update-dot" pointerEvents="none" style={{ position: "absolute", bottom: 2, right: 2, width: 4, height: 4, borderRadius: 2, backgroundColor: UPDATE_INDICATOR_COLOR }} /> : null}
     {open ? <CascadeMenu theme={theme} width={menuWidth(200, scale, window.width - MENU_EDGE * 2)} fitContent top={toolbarButtonSize(scale) + 6} align="right" onClose={() => setOpen(false)} testID="desktop-more-menu" sections={[{ key: "more", items: [
       { key: "refresh", label: board.strings.refreshTasks, icon: "RefreshCw", shortcut: "⌥R", disabled: busy, onSelect: press },
       ...items,
@@ -140,24 +145,14 @@ function DesktopToolbarView(props: {
   const colors = theme.colors;
   const strings = board.strings;
   const inlineSearch = props.width >= 960 * Math.max(1, scale);
+  // Host bindings can be changed or cleared. Arrows always move on the board.
+  const arrows = hostOwnsNavigation();
   // The query lives in the field whenever one is on screen: inline on a wide
   // board, or revealed by its button. A chip would repeat it and its clear ×.
   const fieldVisible = inlineSearch || props.searchOpen;
-  const rawChips = props.filterOptions
+  const chips = props.filterOptions
     ? groupChips(activeChips(board.params, board.defaults, props.filterOptions, strings).filter((chip) => !BAR_OWN_CONTROLS.has(chip.key) && !(fieldVisible && chip.key === "q")), strings)
     : [];
-  const hostChip: ActiveChip | null =
-    (board.hosts?.length ?? 0) > 1 && board.hostScope !== "all"
-      ? {
-          key: "host",
-          kind: strings.host,
-          value: board.selectedHostIds.length === 1
-            ? (board.hosts.find((h) => h.serverId === board.selectedHostIds[0])?.label ?? strings.hostsSelected(1))
-            : strings.hostsSelected(board.selectedHostIds.length),
-          clear: (params) => params,
-        }
-      : null;
-  const chips = hostChip ? [hostChip, ...rawChips] : rawChips;
   const queryInField = fieldVisible && Boolean(board.params.query.trim());
   const chipMenu = props.menu?.startsWith("chips:") ? props.menu : null;
   const groupGone = !!chipMenu && !chips.some((entry) => entry.key === `group:${chipMenu.slice(6)}`);
@@ -173,15 +168,14 @@ function DesktopToolbarView(props: {
   const openSettings = tasksSettingsOpener();
   const updateAvailable = useUpdateIndicator(board.hostId, board.visible);
   const updateLabel = SETTINGS_STRINGS[useTasksLanguage()].versionBadge;
-  const actionCount = (props.filters ? 4 : 1) + Number(!!props.sidebar);
-  const compactActions = actionWidth > 0 && actionWidth < actionCount * roundButtonSize(scale) + (1 + Number(!!props.sidebar) + Number(!!props.filters)) * (toolbarButtonSize(scale) - roundButtonSize(scale)) + (actionCount - 1) * TOOLBAR_GAP;
+  const actionCount = (props.filters ? 5 : 1) + Number(!!props.sidebar);
+  const compactActions = actionWidth > 0 && actionWidth < actionCount * roundButtonSize(scale) + (1 + Number(!!props.sidebar) + 2 * Number(!!props.filters)) * (toolbarButtonSize(scale) - roundButtonSize(scale)) + (actionCount - 1) * TOOLBAR_GAP;
   const moreItems: MenuSection["items"] = [
     ...(compactActions && props.filters ? [
-      { key: "empty", label: props.emptyLanes.collapsed ? strings.emptyLanes.expand : strings.emptyLanes.collapse, disabled: props.emptyLanes.disabled, onSelect: props.emptyLanes.onToggle },
-      { key: "archived", label: strings.archivedLane.row, checked: board.showArchived, onSelect: () => board.setShowArchived(!board.showArchived) },
+      { key: "archived", label: strings.archivedLane.row, shortcut: "⇧A", checked: board.showArchived, onSelect: () => board.setShowArchived(!board.showArchived) },
     ] : []),
     { key: "empty-groups", label: board.showEmptyGroups ? strings.emptyGroups.hide : strings.emptyGroups.show, icon: board.showEmptyGroups ? "EyeOff" : "Eye", shortcut: "G", onSelect: () => board.setShowEmptyGroups(!board.showEmptyGroups) },
-    ...(openSettings ? [{ key: "settings", label: strings.openSettings, accessibilityLabel: updateAvailable ? `${strings.openSettings}, ${updateLabel}` : undefined, icon: "Bolt", shortcut: ",", onSelect: openSettings, trailing: updateAvailable ? <View testID="desktop-settings-update-dot" pointerEvents="none" style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: taskTokens(theme).danger }} /> : undefined }] : []),
+    ...(openSettings ? [{ key: "settings", label: strings.openSettings, accessibilityLabel: updateAvailable ? `${strings.openSettings}, ${updateLabel}` : undefined, icon: "Bolt", shortcut: ",", onSelect: openSettings, trailing: updateAvailable ? <View testID="desktop-settings-update-dot" pointerEvents="none" style={{ width: 4, height: 4, borderRadius: 2, alignSelf: "center", backgroundColor: UPDATE_INDICATOR_COLOR }} /> : undefined }] : []),
     ...(compactActions && props.sidebar ? [{ key: "sidebar", label: props.sidebar.open ? strings.sidebar.hide : strings.sidebar.show, onSelect: props.sidebar.onToggle }] : []),
   ];
   const search = (
@@ -263,10 +257,10 @@ function DesktopToolbarView(props: {
             ) : (
               entry.key === "q" ? (
                 <View key={entry.key} style={{ flexDirection: "row", alignItems: "center", minWidth: 0, maxWidth: "100%", flexShrink: 1, gap: 10 }}>
-                  <Chip chip={entry} onClear={() => board.setParams(entry.clear)} clearLabel={`${strings.clear} ${entry.value}`} theme={theme} />
+                  <SearchQueryChip board={board} theme={theme} />
                   <SearchCoverageItems theme={theme} />
                 </View>
-              ) : <Chip key={entry.key} chip={entry} onClear={entry.key === "host" ? () => board.setHostScope("all") : () => board.setParams(entry.clear)} clearLabel={`${strings.clear} ${entry.value}`} theme={theme} />
+              ) : <Chip key={entry.key} chip={entry} onClear={() => board.setParams(entry.clear)} clearLabel={`${strings.clear} ${entry.value}`} theme={theme} />
             ),
           )}
           {queryInField ? <SearchCoverageItems theme={theme} part="notice" /> : null}
@@ -277,7 +271,8 @@ function DesktopToolbarView(props: {
       <View testID="desktop-toolbar-total" pointerEvents="none" style={{ flexShrink: 0, alignItems: "center" }}>
         <RollingTotal board={board} style={{ fontSize: F.base, fontWeight: "600", color: colors.foreground, fontVariant: ["tabular-nums"] }} />
       </View>
-      <View testID="desktop-toolbar-end" onLayout={(event) => setActionWidth(event.nativeEvent.layout.width)} style={{ flex: 1, flexBasis: 0, minWidth: 0, flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: TOOLBAR_GAP }}>
+      <View testID="desktop-toolbar-end" onLayout={(event) => setActionWidth(event.nativeEvent.layout.width)} style={{ flex: 1, flexBasis: 0, minWidth: 0, flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: compactActions && props.filters ? 0 : TOOLBAR_GAP }}>
+      {props.filters && compactActions ? <LaneButtons board={board} emptyLanes={props.emptyLanes} theme={theme} /> : null}
       {compactActions ? (
         <>
           {props.filters ? <RoundButton icon="Filter" label={strings.filters} theme={theme} badge={props.filters.count} onPress={props.filters.onPress} size={roundButtonSize(scale)} iconSize={roundIconSize(scale)} testID="toolbar-filters" /> : null}
@@ -285,11 +280,11 @@ function DesktopToolbarView(props: {
       ) : <>
       {Platform.OS === "web" && props.keyHints ? (
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-          <KeyCap label="J" theme={theme} />
-          <KeyCap label="K" theme={theme} />
+          <KeyCap label={arrows ? "↓" : "J"} theme={theme} />
+          <KeyCap label={arrows ? "↑" : "K"} theme={theme} />
           <KeyHint text={strings.keys.move} theme={theme} />
-          <KeyCap label="H" theme={theme} />
-          <KeyCap label="L" theme={theme} />
+          <KeyCap label={arrows ? "←" : "H"} theme={theme} />
+          <KeyCap label={arrows ? "→" : "L"} theme={theme} />
           <KeyHint text={strings.keys.lane} theme={theme} />
           <KeyCap label="↵" theme={theme} />
           <KeyHint text={strings.keys.open} theme={theme} />
@@ -301,7 +296,7 @@ function DesktopToolbarView(props: {
       ) : null}
       {props.filters ? (
         <>
-          <EmptyLanesButton emptyLanes={props.emptyLanes} strings={strings} theme={theme} />
+          <LaneButtons board={board} emptyLanes={props.emptyLanes} theme={theme} />
           <RoundButton
             icon="Archive"
             label={strings.archivedLane.row}
@@ -310,7 +305,7 @@ function DesktopToolbarView(props: {
             theme={theme}
             onPress={() => board.setShowArchived(!board.showArchived)}
             size={roundButtonSize(scale)} iconSize={roundIconSize(scale)}
-            tip={`${board.showArchived ? strings.tips.hideArchived : strings.archivedLane.row} (A)`}
+            tip={`${board.showArchived ? strings.tips.hideArchived : strings.archivedLane.row} (⇧A)`}
             testID="toolbar-archived"
           />
           <RoundButton icon="Filter" label={strings.filters} theme={theme} badge={props.filters.count} onPress={props.filters.onPress} size={roundButtonSize(scale)} iconSize={roundIconSize(scale)} tip={strings.filters} testID="toolbar-filters" />
@@ -371,6 +366,23 @@ function ToolbarSearchReveal(props: { visible: boolean; width?: number; children
   </Animated.View>;
 }
 
+function LaneButtons({ board, emptyLanes, theme }: { board: BoardController; emptyLanes: EmptyLanes; theme: PluginTheme }) {
+  const scale = useTasksFontScale();
+  const enabled = board.autoCollapseEmptyLanes;
+  const label = board.strings.emptyLanes.auto;
+  return (
+    <>
+      <RoundButton
+        icon="Columns2" iconContent={<AutoCollapseMark enabled={enabled} color={theme.colors.foreground} size={actionIconSize(scale)} />}
+        label={label} tip={label} selected={enabled} quietOutline theme={theme}
+        size={toolbarButtonSize(scale)} testID="auto-collapse-empty-lanes"
+        onPress={() => board.setAutoCollapseEmptyLanes(!enabled)}
+      />
+      <EmptyLanesButton emptyLanes={emptyLanes} strings={board.strings} theme={theme} />
+    </>
+  );
+}
+
 /** Folds the empty lanes to slim strips, or opens them again. */
 function EmptyLanesButton({ emptyLanes, strings, theme }: { emptyLanes: EmptyLanes; strings: BoardController["strings"]; theme: PluginTheme }) {
   const label = emptyLanes.collapsed ? strings.emptyLanes.expand : strings.emptyLanes.collapse;
@@ -398,9 +410,7 @@ function SidebarSwitch(props: { open: boolean; sheet: boolean; onToggle(): void;
   const size = toolbarButtonSize(scale);
   const [hovered, setHovered] = useState(false);
   const press = usePressCue(hovered);
-  const reduced = useReducedMotion();
-  const lift = surfaceLift(hovered, press.pressed, reduced, "control", press.input);
-  const line = Platform.OS === "web" && !hovered ? "transparent" : colors.border;
+  const line = Platform.OS === "web" ? "transparent" : colors.border;
   return (
     <Pressable
       accessibilityRole="button"
@@ -421,11 +431,10 @@ function SidebarSwitch(props: { open: boolean; sheet: boolean; onToggle(): void;
       style={{
         width: size,
         height: size,
-        borderRadius: Platform.OS === "web" ? 7 : size / 2,
+        borderRadius: size / 2,
         borderWidth: HAIRLINE,
-        backgroundColor: colors.surface0,
-        ...liftStyle(() => taskTokens(props.theme), lift, { border: line }),
-        ...scaleStyle(lift.scale),
+        backgroundColor: hoverFill(colors.surface0, colors.foreground, hovered, press.pressed),
+        borderColor: line,
         alignItems: "center",
         justifyContent: "center",
       }}
@@ -449,10 +458,8 @@ function BarSwitch(props: { icon: string; on: boolean; onPress(): void; label: s
   const icon = actionIconSize(scale);
   const [hovered, setHovered] = useState(false);
   const press = usePressCue(hovered);
-  const reduced = useReducedMotion();
-  const lift = surfaceLift(hovered, press.pressed, reduced, "control", press.input);
-  const line = Platform.OS === "web" && !hovered ? "transparent" : colors.border;
-  const background = colors.surface0;
+  const line = Platform.OS === "web" ? "transparent" : colors.border;
+  const background = hoverFill(colors.surface0, colors.foreground, hovered, press.pressed);
   const iconColor = colors.foreground;
   return (
     <Pressable
@@ -478,11 +485,10 @@ function BarSwitch(props: { icon: string; on: boolean; onPress(): void; label: s
         width: size,
         height: size,
         flexShrink: 0,
-        borderRadius: Platform.OS === "web" ? 7 : size / 2,
+        borderRadius: size / 2,
         borderWidth: HAIRLINE,
         backgroundColor: background,
-        ...liftStyle(() => taskTokens(props.theme), lift, { border: line }),
-        ...scaleStyle(lift.scale),
+        borderColor: line,
         alignItems: "center",
         justifyContent: "center",
       }}
@@ -560,6 +566,7 @@ function DesktopFilterBarView(props: {
   emptyLanes?: EmptyLanes;
 }) {
   const { board, theme, options, menu, setMenu } = props;
+  const home = useHomeDirectory();
   const tablet = Platform.OS !== "web";
   const scale = useTasksFontScale();
   const window = useWindowDimensions();
@@ -570,39 +577,36 @@ function DesktopFilterBarView(props: {
   const count = (list: readonly unknown[]) => (list.length ? ` · ${list.length}` : "");
   const toggle = (menuId: FilterMenu) => setMenu(menu === menuId ? null : menuId);
   const shown = shownFilterOptions(options, board.showEmptyGroups);
+  // With one configured host there is nothing to pick between: the filter hides.
+  const hostFilter = board.hosts.options.length > 1;
   useRequestProjectIcons(iconlessProjects(menu === "project" ? shown.projects.map((project) => project.group) : menu === "workspace" ? shown.workspaceGroups : []), board.tasks.requestProjectIcon);
-  const showHostFilter = (board.hosts?.length ?? 0) > 1;
-  const hostButtonLabel = !showHostFilter || board.hostScope === "all"
-    ? strings.allHosts
-    : board.selectedHostIds.length === 1
-      ? (board.hosts.find((h) => h.serverId === board.selectedHostIds[0])?.label ?? strings.hostsSelected(1))
-      : strings.hostsSelected(board.selectedHostIds.length);
-  const hostAlert = showHostFilter && board.hostStates.some((h) => h.connectionStatus !== "online" || h.error !== null);
-  const hostAlertColor = showHostFilter && board.hostStates.some((h) => h.error !== null || h.connectionStatus === "error")
-    ? colors.statusDanger
-    : colors.statusWarning;
   const words = {
-    host: hostButtonLabel,
     project: strings.project + count(shown.projects.filter((project) => project.on)),
     workspace: strings.workspace + count(params.workspaceIds),
     agent: strings.agent + count(params.providers),
-    label: strings.labels + count(params.labels),
+    host: strings.host + count(params.hosts),
+    label: strings.labels + count(canonicalizeLabels(params.labels)),
     sort: params.sort ? sortLabel(params.sort, strings) : strings.sort,
     laneWidth: strings.laneWidth.names[board.laneWidth],
   };
   // Every word the buttons drop when icon-only: the toggles' only while they show.
   const fit = useLabelFit([
-    ...(showHostFilter ? [words.host] : []),
     words.agent,
+    words.label,
     words.project,
     words.workspace,
-    words.label,
     { text: words.sort, maxWidth: SORT_LABEL_MAX_WIDTH },
+    // Last, so the others keep their measured places while the host filter comes and goes.
+    ...(hostFilter ? [words.host] : []),
   ], !tablet, strings.laneWidth.label);
   const compact = tablet || fit.compact;
   useEffect(() => {
     if (fit.inlineLaneWidth && menu === "laneWidth") setMenu(null);
   }, [fit.inlineLaneWidth, menu, setMenu]);
+  // The host menu's button leaves with the last other host: its open menu, and the backdrop that closes it, go too.
+  useEffect(() => {
+    if (!hostFilter && menu === "host") setMenu(null);
+  }, [hostFilter, menu, setMenu]);
   // An icon-only button's tip leads with the words it dropped: its picks, the sort, the width.
   const tip = (dropped: string, what: string) => (compact ? `${dropped}\n${what}` : what);
   const archivedSwitch = (
@@ -613,16 +617,24 @@ function DesktopFilterBarView(props: {
       onPress={() => board.setShowArchived(!board.showArchived)}
       label={strings.archivedLane.row}
       hint={strings.archivedLane.hint}
-      tip={`${board.showArchived ? strings.tips.hideArchived : strings.archivedLane.row} (A)`}
+      tip={`${board.showArchived ? strings.tips.hideArchived : strings.archivedLane.row} (⇧A)`}
       theme={theme}
       testID="archived-lane-toggle"
     />
   );
-  // At most three switches beside the lane width: the empty groups' sits in the top row, and at the foot of the menus it trims.
-  const withEmptyGroups = (sections: MenuSection[]): MenuSection[] => [
-    ...sections,
-    { key: "empty-groups", items: [{ key: "empty-groups", label: strings.emptyGroups.row, icon: emptyGroupsIcon(board.showEmptyGroups), checked: board.showEmptyGroups, keepOpen: true, onSelect: () => board.setShowEmptyGroups(!board.showEmptyGroups) }] },
-  ];
+  const filterFooter = (field: "hosts" | "providers" | "labels" | "workspaceIds"): MenuItem[] => {
+    const pickedCount = field === "labels" ? canonicalizeLabels(params.labels).length : params[field].length;
+    const reset: MenuItem = {
+      key: "reset", label: strings.reset, keepOpen: true, disabled: pickedCount === 0,
+      onSelect: () => setParams((p) => ({ ...p, [field]: [] })),
+    };
+    if (field === "hosts") return [reset];
+    return [{
+      key: "empty-groups", label: strings.emptyGroups.row, icon: emptyGroupsIcon(board.showEmptyGroups),
+      accessibilityRole: "menuitemcheckbox", checked: board.showEmptyGroups, keepOpen: true,
+      onSelect: () => board.setShowEmptyGroups(!board.showEmptyGroups),
+    }, reset];
+  };
   const subtasksSwitch = (
     <BarSwitch
       icon={resolved.filters.hideSubtasks ? "ListTree" : "Network"}
@@ -631,7 +643,7 @@ function DesktopFilterBarView(props: {
       onPress={() => setParams((p) => ({ ...p, hideSubtasks: !(p.hideSubtasks ?? defaults.hideSubtasks) }))}
       label={strings.showSubtasks}
       hint={strings.showSubtasksHint}
-      tip={`${resolved.filters.hideSubtasks ? strings.showSubtasks : strings.tips.hideSubtasks} (S)`}
+      tip={`${resolved.filters.hideSubtasks ? strings.showSubtasks : strings.tips.hideSubtasks} (⇧S)`}
       theme={theme}
       testID="subtasks-toggle"
     />
@@ -658,25 +670,26 @@ function DesktopFilterBarView(props: {
           and the sort keep the right end while the filters have
           FILTERS_MIN_WIDTH beside them, and wrap below them, still at the
           right, when they do not. */}
-      <View pointerEvents="box-none" onLayout={fit.box("filters")} style={{ flex: 1, minWidth: tablet ? 4 * toolbarButtonSize(scale) + 3 * TOOLBAR_GAP : FILTERS_MIN_WIDTH, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: TOOLBAR_GAP, zIndex: menu && menu !== "sort" ? 2 : 1 }}>
+      <View pointerEvents="box-none" onLayout={fit.box("filters")} style={{ flex: 1, minWidth: tablet ? (hostFilter ? 5 : 4) * toolbarButtonSize(scale) + (hostFilter ? 4 : 3) * TOOLBAR_GAP : FILTERS_MIN_WIDTH, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: TOOLBAR_GAP, zIndex: menu && menu !== "sort" ? 2 : 1 }}>
         {/* The buttons hold one line: once their words would wrap them, they draw their icons alone. */}
         <View testID="filter-bar-controls" pointerEvents="box-none" onLayout={fit.box("controls")} style={{ flexShrink: 0, flexDirection: "row", alignItems: "center", gap: TOOLBAR_GAP, zIndex: 1 }}>
-          {showHostFilter ? (
-            <MenuButton icon="Server" label={words.host} compact={compact} dotColor={hostAlert ? hostAlertColor : undefined} tip={tip(words.host, strings.host)} open={menu === "host"} onPress={() => toggle("host")} theme={theme} testID="filter-bar-host">
+          {hostFilter ? (
+            <MenuButton icon={FILTER_ICONS.host} label={words.host} compact={compact} tip={tip(words.host, strings.tips.host)} open={menu === "host"} onPress={() => toggle("host")} theme={theme} testID="filter-bar-host">
               <CascadeMenu
-                sections={hostMenuSections(board.hostStates, board.hostScope, board.selectedHostIds, theme, strings, board.setHostScope)}
+                sections={hostMenuSections(shown.hosts ?? [], theme, strings, (id) => setParams((p) => ({ ...p, hosts: toggleItem(p.hosts, id) })))}
+                footer={filterFooter("hosts")}
                 theme={theme}
-                width={menuWidth(260, scale, window.width - MENU_EDGE * 2)}
+                width={menuWidth(240, scale, window.width - MENU_EDGE * 2)}
                 top={toolbarButtonSize(scale) + 6}
                 align="left"
-                testID="host-filter-menu"
                 onClose={() => setMenu(null)}
               />
             </MenuButton>
           ) : null}
           <MenuButton icon={FILTER_ICONS.agent} label={words.agent} compact={compact} tip={tip(words.agent, strings.tips.agent)} open={menu === "agent"} onPress={() => toggle("agent")} theme={theme}>
             <CascadeMenu
-              sections={withEmptyGroups(agentMenuSections(shown, theme, strings, (id) => setParams((p) => ({ ...p, providers: toggleItem(p.providers, id) }))))}
+              sections={agentMenuSections(shown, theme, strings, (id) => setParams((p) => ({ ...p, providers: toggleItem(p.providers, id) })))}
+              footer={filterFooter("providers")}
               theme={theme}
               width={menuWidth(240, scale, window.width - MENU_EDGE * 2)}
               top={toolbarButtonSize(scale) + 6}
@@ -684,9 +697,21 @@ function DesktopFilterBarView(props: {
               onClose={() => setMenu(null)}
             />
           </MenuButton>
+          <MenuButton icon={FILTER_ICONS.label} label={words.label} compact={compact} tip={tip(words.label, strings.tips.labels)} open={menu === "label"} onPress={() => toggle("label")} theme={theme}>
+            <CascadeMenu
+              sections={labelMenuSections(shown, theme, strings, (id) => setParams((p) => ({ ...p, labels: toggleLabelItem(p.labels, id) })))}
+              footer={filterFooter("labels")}
+              theme={theme}
+              width={menuWidth(200, scale, window.width - MENU_EDGE * 2)}
+              top={toolbarButtonSize(scale) + 6}
+              align="left"
+              onClose={() => setMenu(null)}
+            />
+          </MenuButton>
           <MenuButton icon={FILTER_ICONS.project} label={words.project} compact={compact} tip={tip(words.project, strings.tips.project)} open={menu === "project"} onPress={() => toggle("project")} theme={theme}>
             <CascadeMenu
-              sections={withEmptyGroups(projectMenuSections(shown, strings, board.hostId, (project) => setParams((p) => toggleProject(p, project))))}
+              sections={projectMenuSections(shown, strings, board.hostId, (project) => setParams((p) => toggleProject(p, project)), home)}
+              footer={filterFooter("workspaceIds")}
               theme={theme}
               width={menuWidth(PROJECT_MENU_WIDTH, scale, window.width - MENU_EDGE * 2)}
               top={toolbarButtonSize(scale) + 6}
@@ -697,7 +722,8 @@ function DesktopFilterBarView(props: {
           </MenuButton>
           <MenuButton icon={FILTER_ICONS.workspace} label={words.workspace} compact={compact} tip={tip(words.workspace, strings.tips.workspace)} open={menu === "workspace"} onPress={() => toggle("workspace")} theme={theme}>
             <CascadeMenu
-              sections={withEmptyGroups(workspaceMenuSections(shown, theme, strings, board.hostId, (id) => setParams((p) => ({ ...p, workspaceIds: toggleItem(p.workspaceIds, id) }))))}
+              sections={workspaceMenuSections(shown, theme, strings, board.hostId, (id) => setParams((p) => ({ ...p, workspaceIds: toggleItem(p.workspaceIds, id) })))}
+              footer={filterFooter("workspaceIds")}
               theme={theme}
               width={menuWidth(260, scale, window.width - MENU_EDGE * 2)}
               top={toolbarButtonSize(scale) + 6}
@@ -706,22 +732,12 @@ function DesktopFilterBarView(props: {
               onClose={() => setMenu(null)}
             />
           </MenuButton>
-          <MenuButton icon={FILTER_ICONS.label} label={words.label} compact={compact} tip={tip(words.label, strings.tips.labels)} open={menu === "label"} onPress={() => toggle("label")} theme={theme}>
-            <CascadeMenu
-              sections={labelMenuSections(shown, theme, strings, (id) => setParams((p) => ({ ...p, labels: toggleItem(p.labels, id) })))}
-              theme={theme}
-              width={menuWidth(200, scale, window.width - MENU_EDGE * 2)}
-              top={toolbarButtonSize(scale) + 6}
-              align="left"
-              onClose={() => setMenu(null)}
-            />
-          </MenuButton>
         </View>
       </View>
       <View testID="filter-bar-end" pointerEvents="box-none" onLayout={fit.box("end")} style={{ flexShrink: tablet ? 0 : 1, maxWidth: "100%", marginLeft: "auto", height: toolbarButtonSize(scale), flexDirection: "row", alignItems: "center", gap: TOOLBAR_GAP, zIndex: menu === "sort" || menu === "laneWidth" ? 2 : 1 }}>
         {tablet ? null : (
           <>
-            {props.emptyLanes ? <EmptyLanesButton emptyLanes={props.emptyLanes} strings={strings} theme={theme} /> : null}
+            {props.emptyLanes ? <LaneButtons board={board} emptyLanes={props.emptyLanes} theme={theme} /> : null}
             {subtasksSwitch}
             {archivedSwitch}
             {compact ? null : <Divider theme={theme} testID="board-switches-divider" />}
@@ -802,7 +818,7 @@ function DesktopFilterBarView(props: {
         {tablet ? (
           <>
             {Platform.OS === "ios" ? null : archivedSwitch}
-            <RoundButton icon="SlidersHorizontal" label={strings.filters} theme={theme} badge={activeFilterCount(params, defaults) + (showHostFilter && board.hostScope !== "all" ? 1 : 0)} onPress={props.onMore} size={roundButtonSize(scale)} iconSize={roundIconSize(scale)} tip={strings.filters} testID="filter-bar-more" />
+            <RoundButton icon="SlidersHorizontal" label={strings.filters} theme={theme} badge={activeFilterCount(params, defaults)} onPress={props.onMore} size={roundButtonSize(scale)} iconSize={roundIconSize(scale)} tip={strings.filters} testID="filter-bar-more" />
           </>
         ) : null}
       </View>
@@ -843,8 +859,8 @@ function useLabelFit(dropped: readonly DroppedWord[], enabled: boolean, laneWidt
         labels = null;
         break;
       }
-      // Restoring a label also restores the chevron, two gaps and side padding.
-      labels += width + 2 * MENU_PADDING + MENU_ICON + MENU_CHEVRON + 2 * LABEL_GAP - toolbarButtonSize(scale);
+      const labeledWidth = width + MENU_ICON + MENU_CHEVRON + 2 * (MENU_PADDING + LABEL_GAP + HAIRLINE);
+      labels += labeledWidth - roundButtonSize(scale);
     }
     const control = laneControl.current;
     const measured = laneMeasure.current;
@@ -928,11 +944,21 @@ function useLabelFit(dropped: readonly DroppedWord[], enabled: boolean, laneWidt
  * label's is its own solid tag in its colour. The rest ("Title has", "Done")
  * keep the muted word.
  */
-function Chip(props: { chip: ActiveChip; onClear(): void; clearLabel: string; theme: PluginTheme }) {
+function Chip(props: { chip: ActiveChip; onClear(): void; clearLabel: string; theme: PluginTheme; onEdit?: { label: string; hint?: string; press(): void }; lead?: ReactNode; shrink?: boolean }) {
   const { chip, theme } = props;
   const colors = theme.colors;
   const scale = useTasksFontScale();
   const unit = chip.unit ?? chip.group;
+  if (chip.key === "q") return (
+    <View testID="search-query-chip" style={{ height: taskControlHeight(Platform.OS === "web" ? 24 : 36, scale), maxWidth: "100%", flexShrink: props.shrink === false ? 0 : 1, flexDirection: "row", alignItems: "center", gap: 4, paddingLeft: 9, paddingRight: 4 }}>
+      <View pointerEvents="none" testID="search-query-chip-fill" style={{ position: "absolute", left: 0, right: 0, height: taskControlHeight(24, scale), borderRadius: taskControlHeight(12, scale), backgroundColor: taskTokens(theme).card.pillFill, borderWidth: HAIRLINE, borderColor: taskTokens(theme).card.pillBorder }} />
+      {props.onEdit ? <HoverPressable hoverTheme={props.theme} accessibilityRole="button" accessibilityLabel={props.onEdit.label} accessibilityHint={props.onEdit.hint} onPress={props.onEdit.press} testID="search-query-edit" style={() => ({ minWidth: 0, flexShrink: 1, height: "100%", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 4 })}>
+        {props.lead}
+        <Text numberOfLines={1} style={{ fontSize: F.sm, color: colors.foregroundMuted, maxWidth: 220, flexShrink: 1 }}>{chip.value}</Text>
+      </HoverPressable> : <Text numberOfLines={1} style={{ fontSize: F.sm, color: colors.foregroundMuted, maxWidth: 220, flexShrink: 1 }}>{chip.value}</Text>}
+      <ClearButton label={props.clearLabel} onPress={props.onClear} theme={theme} touch={Platform.OS !== "web"} />
+    </View>
+  );
   return (
     <View style={{ height: toolbarButtonSize(scale), maxWidth: "100%", flexShrink: 1, flexDirection: "row", alignItems: "center", gap: 4, paddingLeft: 10, paddingRight: 4, borderWidth: HAIRLINE, borderColor: colors.border, borderRadius: 6 }}>
       {unit ? (
@@ -978,7 +1004,7 @@ function GroupChip(props: { group: ChipGroup; open: boolean; onPress(): void; on
           backgroundColor: props.open ? colors.surface1 : "transparent",
         }}
       >
-        <HoverPressable
+        <HoverPressable hoverTheme={props.theme}
           accessibilityRole="button"
           accessibilityState={{ expanded: props.open }}
           accessibilityLabel={props.group.label}
@@ -1014,15 +1040,16 @@ function GroupChip(props: { group: ChipGroup; open: boolean; onPress(): void; on
   );
 }
 
-function ClearButton(props: { label: string; onPress(): void; theme: PluginTheme }) {
+function ClearButton(props: { label: string; onPress(): void; theme: PluginTheme; touch?: boolean }) {
   const colors = props.theme.colors;
   return (
-    <HoverPressable
+    <HoverPressable hoverTheme={props.theme}
       accessibilityRole="button"
       accessibilityLabel={props.label}
       {...tipProps(props.label)}
       onPress={props.onPress}
-      style={(hovered, pressed) => ({ width: 20, height: 20, borderRadius: 4, alignItems: "center", justifyContent: "center", backgroundColor: "transparent", ...liftStyle(() => taskTokens(props.theme), surfaceLift(hovered, pressed)) })}
+      hitSlop={props.touch ? { top: 8, bottom: 8, left: 4, right: 4 } : undefined}
+      style={(hovered, pressed) => ({ width: 20, height: 20, borderRadius: 10, alignItems: "center", justifyContent: "center", backgroundColor: "transparent", ...liftStyle(() => taskTokens(props.theme), surfaceLift(hovered, pressed)) })}
     >
       <Icon name="X" size={12} color={colors.foregroundMuted} />
     </HoverPressable>
@@ -1032,12 +1059,9 @@ function ClearButton(props: { label: string; onPress(): void; theme: PluginTheme
 function ClearAllButton(props: { board: BoardController; theme: PluginTheme }) {
   const scale = useTasksFontScale();
   return (
-    <HoverPressable
+    <HoverPressable hoverTheme={props.theme}
       accessibilityRole="button"
-      onPress={() => {
-        props.board.setHostScope?.("all");
-        props.board.setParams(clearedParams);
-      }}
+      onPress={() => props.board.setParams(clearedParams)}
       style={(hovered, pressed) => ({
         height: toolbarButtonSize(scale),
         paddingHorizontal: MENU_PADDING,
@@ -1063,14 +1087,14 @@ function Divider({ theme, testID }: { theme: PluginTheme; testID?: string }) {
  * icons before native labels truncate; desktop sorts retain `labelMaxWidth`.
  * `compact` drops it for the icon alone, which reads it out.
  */
-function MenuButton(props: { icon: string | React.ReactElement; label: string; compact?: boolean; dotColor?: string; testID?: string; accessibilityLabel?: string; labelMaxWidth?: number; tip?: string; open: boolean; onPress(): void; theme: PluginTheme; children: ReactNode }) {
+function MenuButton(props: { icon: string | React.ReactElement; label: string; compact?: boolean; accessibilityLabel?: string; labelMaxWidth?: number; tip?: string; open: boolean; onPress(): void; theme: PluginTheme; children: ReactNode; testID?: string }) {
   const colors = props.theme.colors;
   const scale = useTasksFontScale();
   const iconOnly = !!props.compact;
   const size = iconOnly ? roundButtonSize(scale) : toolbarButtonSize(scale);
   return (
     <View pointerEvents="box-none" style={{ zIndex: props.open ? 20 : 0, maxWidth: Platform.OS === "web" ? "100%" : undefined, flexShrink: Platform.OS === "web" ? 1 : 0 }}>
-      <HoverPressable
+      <HoverPressable hoverTheme={props.theme}
         testID={props.testID}
         accessibilityRole="button"
         accessibilityLabel={props.accessibilityLabel ?? (props.compact ? props.label : undefined)}
@@ -1097,7 +1121,6 @@ function MenuButton(props: { icon: string | React.ReactElement; label: string; c
         {props.compact ? null : (
           <Text numberOfLines={1} style={{ flexShrink: Platform.OS === "web" ? 1 : 0, maxWidth: props.labelMaxWidth, fontSize: toolbarFontSize(), fontWeight: "500", color: colors.foreground }}>{props.label}</Text>
         )}
-        {props.dotColor ? <View testID={props.testID ? `${props.testID}-dot` : undefined} style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: props.dotColor }} /> : null}
         {iconOnly ? null : <Icon name="ChevronDown" size={MENU_CHEVRON} color={colors.foregroundMuted} />}
       </HoverPressable>
       {props.open ? props.children : null}
@@ -1106,8 +1129,19 @@ function MenuButton(props: { icon: string | React.ReactElement; label: string; c
 }
 
 
-/** The same Contains chip beside compact search fields. */
-export function SearchQueryChip({ board, theme }: { board: BoardController; theme: PluginTheme }) {
-  if (!board.params.query.trim()) return null;
-  return <Chip chip={{ key: "q", kind: board.strings.searchContains, value: `「${board.params.query.trim()}」`, clear: (params) => ({ ...params, query: "" }) }} onClear={() => board.setParams((params) => ({ ...params, query: "" }))} clearLabel={`${board.strings.clear} ${board.strings.searchContains}`} theme={theme} />;
+/** Each whitespace-separated search term can be removed independently. */
+export function SearchQueryChip({ board, theme, onEdit, editHint, lead, scrollable = true }: { board: BoardController; theme: PluginTheme; onEdit?(): void; editHint?: string; lead?: ReactNode; scrollable?: boolean }) {
+  const scale = useTasksFontScale();
+  const words = board.params.query.trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return null;
+  const chips = words.map((word, index) => {
+    const clear = (params: BoardController["params"]) => ({ ...params, query: params.query.trim().split(/\s+/).filter((_, position) => position !== index).join(" ") });
+    return <Chip key={`${index}:${word}`} chip={{ key: "q", kind: board.strings.searchContains, value: `「${word}」`, clear }} onClear={() => board.setParams(clear)} clearLabel={`${board.strings.clear} ${word}`} theme={theme} lead={index === 0 ? lead : undefined} shrink={words.length === 1} onEdit={onEdit ? { label: `${board.strings.editSearch}: ${word}`, hint: editHint, press: onEdit } : undefined} />;
+  });
+  if (words.length === 1) return chips[0];
+  const rowStyle = { flexDirection: "row" as const, alignItems: "center" as const, gap: 6 };
+  if (!scrollable) return <View testID="search-query-chips" style={rowStyle}>{chips}</View>;
+  return <ScrollView testID="search-query-chips" horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled" style={{ minWidth: 0, maxWidth: "100%", flexGrow: 0, flexShrink: 1, height: taskControlHeight(Platform.OS === "web" ? 24 : 36, scale) }} contentContainerStyle={rowStyle}>
+    {chips}
+  </ScrollView>;
 }

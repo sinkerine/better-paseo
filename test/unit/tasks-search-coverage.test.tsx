@@ -3,7 +3,7 @@ import TestRenderer, { act } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "./helpers/quiet-renderer";
 vi.mock("react-native", () => import("./helpers/rn-mock"));
-vi.mock("@getpaseo/plugin/client/react-native", async () => {
+vi.mock("@getpaseo/plugin/client/ui", async () => {
   const rn = await import("./helpers/rn-mock");
   return { Icon: rn.View, TextInput: rn.TextInput };
 });
@@ -231,6 +231,13 @@ it("opens after 300 ms hover and cancels an interrupted hover", () => {
   act(() => row().props.onHoverIn());
   act(() => { vi.advanceTimersByTime(300); });
   expect(hosts("search-coverage-popover")).toHaveLength(1);
+  const close = hosts("search-coverage-popover")[0]!.find((node) => typeof node.type === "string" && node.props.accessibilityRole === "button");
+  act(() => close.props.onHoverIn());
+  expect(close.props.style.backgroundColor).not.toBe("transparent");
+  act(() => close.props.onHoverOut());
+  expect(close.props.style.backgroundColor).toBe("transparent");
+  act(() => close.props.onPress());
+  expect(hosts("search-coverage-popover")).toHaveLength(0);
 });
 
 it("removes the old bottom-wide coverage component", () => {

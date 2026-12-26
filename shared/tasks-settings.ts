@@ -5,7 +5,7 @@ import { z } from "zod";
  * Settings of the Tasks board (docs/tasks-board.md, "插件设置").
  *
  * Shared presentation and data options remain host-scoped. The four board
- * layout fields (hideSubtasks, showArchived, showEmptyGroups, laneWidth) are
+ * layout fields (hideSubtasks, showArchived, showEmptyGroups, autoCollapseEmptyLanes, laneWidth) are
  * retained only as one-time migration seeds for device-preferences.ts;
  * their live values and subsequent edits stay on the client device.
  * Every field degrades to its default on its own (`catch`),
@@ -171,15 +171,16 @@ export const tasksSettingsSchema = z.object({
        * asks the daemon for no archived agent.
        */
       showArchived: flag(true),
+      autoCollapseEmptyLanes: flag(false),
       /**
        * The filter menus, the filter sheet and the sidebar's groups list
-       * every agent, project, workspace and label Paseo has, a count of 0
+       * every agent, label, project and workspace Paseo has, a count of 0
        * where the board has none. Done and archived cards count. Off, they
        * list only those with a card (or picked). On by default.
        */
       showEmptyGroups: flag(true),
     })
-    .catch({ doneWindow: "7d", hideSubtasks: false, laneWidth: "default", showArchived: true, showEmptyGroups: true }),
+    .catch({ doneWindow: "7d", hideSubtasks: false, laneWidth: "default", showArchived: true, showEmptyGroups: true, autoCollapseEmptyLanes: false }),
   sidebar: z.object({ count: z.enum(SIDEBAR_COUNTS).catch("all") }).catch({ count: "all" }),
 });
 

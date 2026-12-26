@@ -1,8 +1,8 @@
 import { useMemo, useSyncExternalStore } from "react";
-import { useRpc } from "@getpaseo/plugin/client";
+import { useRpc } from "../../debug/use-rpc";
 import type { PaseoAgentTimelineHandle, PaseoApi } from "@getpaseo/client";
 import { titleUndoRpc, titleUpdateRpc, type TitleUpdateState } from "../../../shared/title-generation";
-import { getHostRpc, useHostRpc } from "../host-rpc";
+import { resolveTasksLanguage } from "../i18n";
 
 const IDLE: TitleUpdateState = { state: "idle" };
 const RUNNING: TitleUpdateState = { state: "running" };
@@ -222,32 +222,16 @@ export type TitleUpdateControl = ReturnType<typeof createTitleUpdateControl>;
 
 // Keep an in-flight action across board remounts, independently for each host API.
 const controls = new WeakMap<PaseoApi, TitleUpdateControl>();
-export function useTitleUpdateControl(
-  paseo: PaseoApi | null,
-  mode: "apply" | "preview" = "apply",
-  hostId?: string,
-  primaryHostId?: string,
-): TitleUpdateControl | undefined {
+export function useTitleUpdateControl(paseo: PaseoApi, mode: "apply" | "preview" = "apply"): TitleUpdateControl {
   const call = useRpc(titleUpdateRpc);
   const restore = useRpc(titleUndoRpc);
-  const hostRpc = useHostRpc(hostId);
-  const isRemote = Boolean(hostId && primaryHostId && hostId !== primaryHostId);
   return useMemo(() => {
-    if (!paseo) return undefined;
-    if (isRemote && !hostRpc) return undefined;
-    const activeRpc = hostRpc ?? (hostId ? getHostRpc(hostId) : null);
-    const runCall = activeRpc ? (input: Parameters<typeof call>[0]) => activeRpc.call(titleUpdateRpc, input) : call;
-    const runRestore = activeRpc ? (input: Parameters<typeof restore>[0]) => activeRpc.call(titleUndoRpc, input) : restore;
     const existing = mode === "apply" ? controls.get(paseo) : undefined;
     if (existing) return existing;
-    const control = createTitleUpdateControl(
-      (input) => runCall({ ...input, mode }),
-      (helperId, onChunk) => watchReply(paseo, helperId, onChunk),
-      mode === "apply" ? runRestore : undefined,
-    );
+    const control = createTitleUpdateControl((input) => call(input.action === "start" ? { ...input, mode, language: resolveTasksLanguage() } : { ...input, mode }), (helperId, onChunk) => watchReply(paseo, helperId, onChunk), mode === "apply" ? restore : undefined);
     if (mode === "apply") controls.set(paseo, control);
     return control;
-  }, [paseo, call, restore, mode, hostRpc, hostId, isRemote]);
+  }, [paseo, call, restore, mode]);
 }
 
 type LiveApi = { agents: { ref(id: string): { timeline: Pick<PaseoAgentTimelineHandle, "subscribe"> } } };

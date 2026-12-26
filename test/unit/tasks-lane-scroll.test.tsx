@@ -3,9 +3,11 @@ import TestRenderer, { act, type ReactTestInstance } from "react-test-renderer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "./helpers/quiet-renderer";
 
+const screenActions = { openScreen: vi.fn() };
+
 const draws = vi.hoisted(() => new Map<unknown, number>());
 vi.mock("react-native", () => import("./helpers/rn-mock"));
-vi.mock("@getpaseo/plugin/client/react-native", async () => {
+vi.mock("@getpaseo/plugin/client/ui", async () => {
   const rn = await import("./helpers/rn-mock");
   return {
     ...rn,
@@ -69,13 +71,14 @@ async function mount(os: "android" | "ios" | "web" = "android") {
       settings: DEFAULT_TASKS_SETTINGS, laneWidth: DEFAULT_TASKS_SETTINGS.board.laneWidth,
       laneOrder: LANE_ORDER, params: { ...EMPTY_PARAMS, hideSubtasks },
       defaults: { hideSubtasks: false, doneWindow: "all" },
+      hosts: { options: [], merged: false },
       tasks, lanes, hidden: Object.fromEntries(LANE_ORDER.map((id) => [id, 0])) as Record<LaneId, number>,
       callbacks: { onReveal: noop }, visible: false, highlighted: null,
       cardById: (id: string) => tasks.byId.get(id),
     };
     const rootRef = React.useRef(null);
     const handlers = React.useRef(null);
-    return <DesktopBoard screen={{ theme, host: { id: "lane-scroll-test", label: "Local" }, layout: { compact: false, platform: os }, params: {} }} board={board as BoardController} rootRef={rootRef} handlers={handlers} />;
+    return <DesktopBoard screen={{ ...screenActions, theme, host: { id: "lane-scroll-test", label: "Local" }, layout: { compact: false, platform: os }, params: {} }} board={board as BoardController} rootRef={rootRef} handlers={handlers} />;
   }
   await act(async () => { renderer = TestRenderer.create(<Harness />); });
   act(() => {

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useMemo, useRef } from "react";
+import React, { createContext, useCallback, useContext, useMemo, useRef } from "react";
 import { Platform, View } from "react-native";
 import type { ExtendedThemeTokens } from "../theme-tokens";
 import { selectionSurface } from "../selection-actions";
@@ -6,15 +6,19 @@ import { codeSurface } from "../host-font-escape";
 import { surfaceProps } from "../view-props";
 import { perfOn, probeMarkdown } from "../../debug/perf";
 import { createBlockCache, splitBlocks, type BlockCache } from "./blocks";
-import { blockKind, lexBlock, warmLexer } from "./lex";
+import { blockKind, directiveMode, lexBlock, warmLexer, type DirectiveMode } from "./lex";
 import { repairTail } from "./repair";
 import type { RenderContext } from "./render/context";
+import { useLinkServices } from "../use-link-card";
+import { anchorsReplyTranslation } from "./render/first-line";
+import { MentionModalHost } from "./render/mention-span";
 import { MdBlock } from "./render/md-block";
-import { buildStyles, variantMetrics, type MarkdownVariant } from "./render/styles";
-import { useZoomedTokens } from "../../ui/text-zoom";
-import { dismissBlockSelection } from "./render/block-selection";
+import { buildStyles, variantMetrics, type MarkdownTextTone, type MarkdownVariant } from "./render/styles";
+import { TextZoomContext, useZoomedTokens } from "../../ui/text-zoom";
+import { markdownTapProps, tableTapProps } from "./render/selection-taps";
+import { SelectionTranslationContext, bindSelectionScopeElement, selectionScopeDataSet } from "../../translation/selection";
 
-export { MARKDOWN_VARIANTS, type MarkdownVariant } from "./render/styles";
+export { MARKDOWN_VARIANTS, type MarkdownTextTone, type MarkdownVariant } from "./render/styles";
 
 /**
  * True inside native details panels and the web drawer: block prose (a view given `size`)
@@ -24,11 +28,23 @@ export { MARKDOWN_VARIANTS, type MarkdownVariant } from "./render/styles";
 export const TimelineProseContext = createContext(false);
 
 export interface MarkdownViewProps {
+  lineStart?: number;
+  onLocation?(y: number): void;
   text: string;
+  /** Interpret structured directives in an assistant reply. */
+  codexDirectives?: boolean;
+  /**
+   * An assistant reply, from any provider: the Feishu bridge's markup in it is
+   * drawn (an opening turn phase tag as a status chip, a `feishu-decision`
+   * block as a card). User messages and other prose leave it as written.
+   */
+  assistantReply?: boolean;
   /** Optional inline decoration, leaving Markdown layout and parsing intact. */
   renderText?(text: string): React.ReactNode;
   /** False for a continuation row of the same reply. */
   firstBlock?: boolean;
+  /** Spacing adjustment below an opening rule that marks a timeline message boundary. */
+  openingRuleMargin?: number;
   /** A new list row continues the preceding tight list's item spacing. */
   listContinuation?: boolean;
   tokens: ExtendedThemeTokens;
@@ -45,14 +61,24 @@ export interface MarkdownViewProps {
   compact?: boolean;
   /** One step quieter: muted text a size down (a thought, not the answer). */
   quiet?: boolean;
+  /** Warning displays system/API error replies in a tinted card. */
+  tone?: MarkdownTextTone;
+  /** Extra trailing padding inside a warning card to clear an overlaid corner action. */
+  warningActionInset?: number;
+  /** Whether native double-tap block selection is enabled. */
+  blockSelection?: boolean;
+  replyGutter?: number;
+  replyProseAction?: React.ReactNode;
   /**
    * Metrics base instead of the reply's content size. Tool and thought prose
    * pass `blockProseBase`, which equals the content size at the default block
    * size and grows with the setting.
    */
   size?: number;
+  /** The timeline reply’s file images, including across virtual rows. */
+  imagePaths?: readonly string[];
   /** Press on a file path in the prose. */
-  onRevealPath?: (path: string) => void;
+  onRevealPath?: (path: string, onMissing?: () => void) => void;
   /** Debug only: names this message so the perf probes can track it across chunks. */
   probeId?: string;
 }
@@ -69,8 +95,8 @@ interface Split {
   tail: string;
 }
 
-function split(text: string, cache: BlockCache, streaming: boolean): Split {
-  const blocks = splitBlocks(text, cache);
+function split(text: string, cache: BlockCache, streaming: boolean, directives: DirectiveMode): Split {
+  const blocks = splitBlocks(text, cache, directives);
   const last = blocks[blocks.length - 1] ?? "";
   return { blocks, tail: streaming ? repairTail(last) : last };
 }
@@ -82,9 +108,14 @@ function split(text: string, cache: BlockCache, streaming: boolean): Split {
  * the tail re-renders.
  */
 export function MarkdownView({
+  lineStart,
+  onLocation,
   text,
+  codexDirectives = false,
+  assistantReply = false,
   renderText,
   firstBlock = true,
+  openingRuleMargin = 0,
   listContinuation = false,
   tokens: given,
   variant,
@@ -92,17 +123,26 @@ export function MarkdownView({
   collapseCode = false,
   compact = false,
   quiet = false,
+  tone = "default",
+  warningActionInset,
+  blockSelection = true,
+  replyGutter,
+  replyProseAction,
   size,
   onRevealPath,
+  imagePaths,
   probeId,
 }: MarkdownViewProps) {
   // The phone drawer's pinch zoom, when inside it.
   const tokens = useZoomedTokens(given);
+  // Any assistant reply may carry `::browser-complete`; the rest of the Codex
+  // directive set stays gated on a Codex-family provider.
+  const directives = directiveMode(codexDirectives, assistantReply);
   // One cache per message, owned by this component: never shared with
   // another reply that streams at the same time.
-  const cacheRef = useRef<BlockCache | null>(null);
-  if (cacheRef.current === null) cacheRef.current = createBlockCache();
-  const cache = cacheRef.current;
+  const cacheRef = useRef<{ directives: DirectiveMode; cache: BlockCache } | null>(null);
+  if (cacheRef.current === null || cacheRef.current.directives !== directives) cacheRef.current = { directives, cache: createBlockCache() };
+  const cache = cacheRef.current.cache;
   // The flip probe compares a view with its own previous parse. `probeId`
   // names the message by timestamp, and several replies can share a
   // millisecond (seen on web history-100: 41 "flips" between unrelated
@@ -115,14 +155,14 @@ export function MarkdownView({
   const instance = probeId === undefined ? undefined : instanceRef.current?.instance;
 
   const { blocks, tail } = useMemo(() => {
-    if (!perfOn()) return split(text, cache, streaming);
+    if (!perfOn()) return split(text, cache, streaming, directives);
     let result: Split = { blocks: [], tail: "" };
     probeMarkdown(instance, text, (source) => {
-      result = split(source, cache, streaming);
+      result = split(source, cache, streaming, directives);
       const last = result.blocks.length - 1;
       const kinds = result.blocks.map((raw, index) => ({
         kind: blockKind(
-          index === last ? lexBlock(result.tail, streaming) : lexBlock(raw),
+          index === last ? lexBlock(result.tail, streaming, directives) : lexBlock(raw, false, directives),
         ),
       }));
       // A tail the repair held back entirely (a lone `#` or `-`) draws
@@ -131,19 +171,23 @@ export function MarkdownView({
       return kinds;
     });
     return result;
-  }, [text, cache, streaming, instance]);
+  }, [text, cache, streaming, instance, directives]);
 
   // Sizes follow the host's content size (S7 §2.3); the metrics object is
   // cached per input, so the context — and every finished block — stays put
   // while the reply streams.
   const timelineProse = useContext(TimelineProseContext) && size !== undefined;
+  const zoom = useContext(TextZoomContext);
+  const scaledSize = size !== undefined && typeof zoom !== "number" ? Math.round(size * zoom.scale) : size;
   const metrics = timelineProse
     ? variantMetrics(variant, tokens.typography.content.size, compact)
-    : variantMetrics(variant, size ?? tokens.typography.content.size, compact, quiet);
-  const styles = useMemo(() => buildStyles(tokens, variant, metrics, quiet), [tokens, variant, metrics, quiet]);
+    : variantMetrics(variant, scaledSize ?? tokens.typography.content.size, compact, quiet);
+  const styles = useMemo(() => buildStyles(tokens, variant, metrics, quiet, tone), [tokens, variant, metrics, quiet, tone]);
   // iOS only: elsewhere prose is the same `Text` either way, and the context
   // must stay put when the reply settles so finished blocks are not redrawn.
   const plainProse = Platform.OS === "ios" && (streaming || renderText !== undefined);
+  // Read once per reply and handed to its links: a link holds no hooks of its own.
+  const links = useLinkServices(tokens);
   const context = useMemo<RenderContext>(
     () => ({
       styles,
@@ -152,10 +196,16 @@ export function MarkdownView({
       variant,
       collapseCode,
       plainProse,
+      directives,
+      assistantReply,
+      blockSelection,
+      replyGutter,
       onRevealPath,
+      imagePaths,
       renderText,
+      links,
     }),
-    [styles, tokens, metrics, variant, collapseCode, plainProse, onRevealPath, renderText],
+    [styles, tokens, metrics, variant, collapseCode, plainProse, directives, assistantReply, blockSelection, replyGutter, onRevealPath, imagePaths, renderText, links],
   );
 
   // A streamed chunk changes the tail and leaves every block before it as it
@@ -169,31 +219,76 @@ export function MarkdownView({
   const nodes = useMemo(() => {
     const before = drawn.current?.context === context && drawn.current.firstBlock === firstBlock ? drawn.current.blocks : null;
     const last = displayBlocks.length - 1;
+    const openingRule = openingRuleMargin !== 0 ? displayBlocks.findIndex((block) => block.trim() !== "") : -1;
+    const leadingContent = displayBlocks.findIndex((raw, index) =>
+      lexBlock(raw, streaming && index === last, directives).some((token) =>
+        token.type !== "space" && token.type !== "def" && token.type !== "hr"));
+    const actionIndex = replyProseAction ? displayBlocks.findIndex((raw, index) =>
+      lexBlock(raw, streaming && index === last, directives).some(anchorsReplyTranslation)) : -1;
     const next = displayBlocks.map((raw, index): DrawnBlock => {
       const open = streaming && index === last;
+      const ruleMargin = index === openingRule ? openingRuleMargin : 0;
+      const replyAction = index === actionIndex ? replyProseAction : undefined;
+      const leading = index === leadingContent;
       const previous = before?.[index];
-      if (previous && previous.raw === raw && previous.open === open) return previous;
+      if (previous && previous.raw === raw && previous.open === open && previous.ruleMargin === ruleMargin && previous.replyAction === replyAction && previous.leading === leading) return previous;
       return {
         raw,
         open,
+        leading,
+        ruleMargin,
+        replyAction,
         node: (
-          <MdBlock key={`b${index}`} id={`b${index}`} raw={raw} open={open} first={firstBlock && index === 0} context={context} />
+          <MdBlock key={`b${index}`} id={`b${index}`} raw={raw} open={open} first={firstBlock && index === 0}
+            leading={leading} openingRuleMargin={ruleMargin} replyAction={replyAction} context={context} />
         ),
       };
     });
     drawn.current = { context, firstBlock, blocks: next };
     return next.map((block) => block.node);
-  }, [displayBlocks, streaming, context, firstBlock]);
+  }, [displayBlocks, streaming, context, firstBlock, openingRuleMargin, replyProseAction, directives]);
 
+  const location = useMemo(() => {
+    if (!lineStart) return -1;
+    let line = 1;
+    return displayBlocks.findIndex((raw, index) => {
+      line += raw.split("\n").length - 1;
+      return line > lineStart || (index === displayBlocks.length - 1 && line === lineStart);
+    });
+  }, [displayBlocks, lineStart]);
+
+  // On web the selection bar is DOM and reads the conversation a selection
+  // belongs to from the surface it was made in.
+  // The element itself carries the scope and its translator (React Native Web
+  // hands the DOM node to the ref); the attributes only mark it for `closest`.
+  const scope = useContext(SelectionTranslationContext);
+  const web = Platform.OS === "web";
+  const scopeData = web ? selectionScopeDataSet(scope) : null;
+  const surface = metrics.mono ? surfaceProps(selectionSurface, codeSurface) : selectionSurface;
+  const bindScope = useCallback((node: View | null) => {
+    if (!node || !scope) return;
+    bindSelectionScopeElement(node, scope);
+    return () => bindSelectionScopeElement(node, null);
+  }, [scope]);
+
+  const content = location < 0 ? nodes : nodes.map((node, index) => index !== location ? node : (
+    <View key={"location-" + lineStart} testID="markdown-location"
+      onLayout={(event) => onLocation?.(event.nativeEvent.layout.y)}>{node}</View>
+  ));
   return (
     // The terminal variant sets the whole body in the mono face, so the whole
     // reply is a code surface the host's UI font rule must skip.
     <View
-      onTouchStart={dismissBlockSelection}
-      {...(metrics.mono ? surfaceProps(selectionSurface, codeSurface) : selectionSurface)}
-      style={[styles.root, !firstBlock && { paddingTop: listContinuation ? metrics.itemGap : metrics.blockGap }]}
+      ref={web && scope ? bindScope : undefined}
+      {...(web ? null : blockSelection ? markdownTapProps : tableTapProps)}
+      {...(scopeData ? surfaceProps(surface, { dataSet: scopeData } as never) : surface)}
+      style={[
+        styles.root,
+        tone === "warning" && warningActionInset !== undefined && { paddingRight: warningActionInset },
+        !firstBlock && { paddingTop: listContinuation ? metrics.itemGap : metrics.blockGap },
+      ]}
     >
-      {nodes}
+      {web ? content : <MentionModalHost>{content}</MentionModalHost>}
     </View>
   );
 }
@@ -201,6 +296,9 @@ export function MarkdownView({
 interface DrawnBlock {
   raw: string;
   open: boolean;
+  leading: boolean;
+  ruleMargin: number;
+  replyAction?: React.ReactNode;
   node: React.ReactNode;
 }
 

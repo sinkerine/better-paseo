@@ -10,6 +10,7 @@ import {
   clampWidth,
   escapeStep,
   readSidebarPreference,
+  parseSidebarPreference,
   resetSidebarPreference,
   selectionReducer,
   sidebarMode,
@@ -81,9 +82,25 @@ describe("sidebar width", () => {
     expect(tabletSidebarWidth(460, 480)).toBe(436);
   });
 
-  it.each([210, 220, 239, 240, 260, 280, 300, 319])("allows a %i pt tablet floating sidebar", (width) => {
+  it.each([240, 260, 280, 300, 319])("allows a %i pt tablet floating sidebar", (width) => {
     expect(tabletSidebarWidth(900, width)).toBe(width);
-    expect(tabletSidebarWidth(900, 209)).toBe(210);
+    expect(tabletSidebarWidth(900, 209)).toBe(240);
+  });
+  it.each(["inline", "floating"] as const)("clamps a native %s sidebar at 240 without changing desktop", (mode) => {
+    expect(sidebarWidth(2000, 200, mode, 240)).toBe(240);
+    expect(sidebarWidth(2000, 240, mode, 240)).toBe(240);
+    expect(sidebarWidth(2000, 240, mode)).toBe(260);
+  });
+  it.each(["ios", "android", "web"])("reads a saved narrow sidebar width for %s", (os) => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = os;
+    try {
+      expect(parseSidebarPreference({ open: true, width: 240, floatingWidth: 210 }))
+        .toEqual({ open: true, width: os === "web" ? 260 : 240, floatingWidth: 240 });
+      expect(parseSidebarPreference({ open: true, width: 200, floatingWidth: 200 }))
+        .toEqual({ open: true, width: os === "web" ? 260 : 240, floatingWidth: 240 });
+    } finally {
+      delete (globalThis as { __rnMockOS?: string }).__rnMockOS;
+    }
   });
   it.each(["inline", "floating"] as const)("keeps the user's width up to 800 px while there is room in %s mode", (mode) => {
     expect(sidebarWidth(2000, 380, mode)).toBe(380);
@@ -118,6 +135,47 @@ describe("sidebar selection", () => {
     expect(run({ type: "click", id: "a" }, { type: "clear" })).toBe(NO_SELECTION);
   });
 
+  it("tells two hosts' tasks under one id apart", () => {
+    const studio = run({ type: "click", id: "a", host: "studio" });
+    expect(studio).toEqual({ id: "a", host: "studio", tab: "messages", back: [] });
+    // The same id on another host is another task: a click shows it, not keeps the first.
+    expect(selectionReducer(studio, { type: "click", id: "a", host: "mini" })).toEqual({ id: "a", host: "mini", tab: "messages", back: [] });
+    expect(selectionReducer(studio, { type: "click", id: "a" })).toEqual({ id: "a", tab: "messages", back: [] });
+    // A jump stays on the host, and going back returns to the card's host.
+    const jumped = selectionReducer(studio, { type: "jump", id: "b" });
+    expect(jumped).toEqual({ id: "b", host: "studio", tab: "messages", back: [{ id: "a", host: "studio", tab: "messages" }] });
+    expect(selectionReducer(selectionReducer(run({ type: "click", id: "a" }), { type: "jump", id: "b" }), { type: "click", id: "c", host: "mini" })).toEqual({ id: "c", host: "mini", tab: "messages", back: [] });
+    expect(selectionReducer(jumped, { type: "back" })).toEqual({ id: "a", host: "studio", tab: "messages", back: [] });
+  });
+
+  it("disambiguates two provider subagents sharing a child id under different parents, and separates them from a same-id real task", () => {
+    const subUnderA = run({ type: "click", id: "child-1", subagentParentId: "parent-A" });
+    expect(subUnderA).toEqual({ id: "child-1", subagentParentId: "parent-A", tab: "messages", back: [] });
+    // Clicking same child-1 under parent-B updates selection instead of treating it as a no-op!
+    const subUnderB = selectionReducer(subUnderA, { type: "click", id: "child-1", subagentParentId: "parent-B" });
+    expect(subUnderB).toEqual({ id: "child-1", subagentParentId: "parent-B", tab: "messages", back: [] });
+    // Clicking a real task with id "child-1" records `subagentParentId: null` so removing the real task never falls back to a subagent!
+    const realTask = selectionReducer(subUnderB, { type: "click", id: "child-1", subagentParentId: null });
+    expect(realTask).toEqual({ id: "child-1", subagentParentId: null, tab: "messages", back: [] });
+    // Jumping from subUnderA to parent-A resolves to the real parent and going back restores `subagentParentId: "parent-A"`!
+    const jumpedToParent = selectionReducer(subUnderA, { type: "jump", id: "parent-A" });
+    expect(jumpedToParent).toEqual({
+      id: "parent-A",
+      tab: "messages",
+      back: [{ id: "child-1", subagentParentId: "parent-A", tab: "messages" }],
+    });
+    expect(selectionReducer(jumpedToParent, { type: "back" })).toEqual(subUnderA);
+    // Clicking a provider subagent whose id equals its parent's id still keeps the parent in `back`!
+    const subSameAsParent = run({ type: "click", id: "parent-A", parent: "parent-A", subagentParentId: "parent-A" });
+    expect(subSameAsParent).toEqual({
+      id: "parent-A",
+      subagentParentId: "parent-A",
+      tab: "messages",
+      back: [{ id: "parent-A", tab: "messages" }],
+    });
+  });
+
+
   it("jumps to a parent or subtask and goes back through the earlier cards", () => {
     const jumped = run({ type: "click", id: "a" }, { type: "jump", id: "b" }, { type: "jump", id: "c" });
     expect(jumped).toEqual({ id: "c", tab: "messages", back: [{ id: "a", tab: "messages" }, { id: "b", tab: "messages" }] });
@@ -126,6 +184,17 @@ describe("sidebar selection", () => {
     expect(selectionReducer(selectionReducer(once, { type: "back" }), { type: "back" })).toEqual({ id: "a", tab: "messages", back: [] });
     // A click on a card starts over.
     expect(selectionReducer(jumped, { type: "click", id: "c" })).toEqual({ id: "c", tab: "messages", back: [] });
+  });
+
+  it("keeps the parent to go back to when a card's subtask row shows the subtask", () => {
+    const shown = run({ type: "click", id: "a" }, { type: "click", id: "child", parent: "p" });
+    expect(shown).toEqual({ id: "child", tab: "messages", back: [{ id: "p", tab: "messages" }] });
+    expect(selectionReducer(shown, { type: "click", id: "child", parent: "p" })).toBe(shown);
+    expect(escapeStep(shown, false)).toBe("back");
+    expect(selectionReducer(shown, { type: "back" })).toEqual({ id: "p", tab: "messages", back: [] });
+    // A plain click on the same subtask drops the way back; a card is never its own parent.
+    expect(selectionReducer(shown, { type: "click", id: "child" })).toEqual({ id: "child", tab: "messages", back: [] });
+    expect(run({ type: "click", id: "p", parent: "p" })).toEqual({ id: "p", tab: "messages", back: [] });
   });
 
   it("restores each page when going back, including through Esc", () => {

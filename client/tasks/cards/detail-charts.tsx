@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Pressable, StyleSheet, View, type LayoutChangeEvent, type TextStyle, type ViewStyle } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon } from "@getpaseo/plugin/client/react-native";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { mix } from "../../components/theme-tokens";
 import { ProgressRing } from "../../ui/progress-ring";
 import type { TasksLanguage } from "../i18n";
@@ -23,16 +23,15 @@ import {
 import { formatTokens } from "./format";
 import { cardStrings } from "./strings";
 import type { TaskTokens } from "./tokens";
+import { formatFullStamp } from "../../ui/time";
 import { useHover } from "../../ui/use-hover";
-import { useReducedMotion } from "../../ui/use-reduced-motion";
+import { hoverFill } from "../hover-fill";
 import { tipProps } from "./card-hints";
 import { tipChrome } from "./panel";
 import { webTransition } from "./action-style";
-import { liftStyle, scaleStyle, surfaceLift } from "./surface-lift";
-import { usePressCue } from "./action-pressable";
 
 /**
- * The details card's charts (`docs/prototypes/task-details-rich.md`, board 6),
+ * The details card's charts (`https://github.com/RoundRedDot/better-paseo/blob/f2ab453297c4ccb88a08e2129af0cb3528c4e628/docs/prototypes/task-details-rich.md`, board 6),
  * every one drawn with Views: the plugin sandbox has no SVG. Tooltips show on
  * hover with a pointer and on a tap with touch, where a tap elsewhere or 3 s
  * hides them.
@@ -424,6 +423,7 @@ export function TimelineChart(props: { timeline: Timeline; liveColor: string; to
         ))}
         {line.points.map((point, index) => {
           const last = index === lastIndex;
+          const hint = tipProps(formatFullStamp(new Date(point.at)));
           const color = last && line.live ? props.liveColor : null;
           const edge = index === 0 ? "start" : last ? "end" : "middle";
           const labelLeft = edge === "start" ? 0 : edge === "end" ? width - LABEL_WIDTH : at[index]! * width - LABEL_WIDTH / 2;
@@ -432,6 +432,7 @@ export function TimelineChart(props: { timeline: Timeline; liveColor: string; to
               {last && props.endMark ? (
                 <View
                   testID="detail-timeline-end-mark"
+                  {...hint}
                   style={{
                     position: "absolute",
                     top: 21 - END_MARK / 2,
@@ -448,6 +449,7 @@ export function TimelineChart(props: { timeline: Timeline; liveColor: string; to
                 </View>
               ) : (
                 <View
+                  {...hint}
                   style={{
                     position: "absolute",
                     top: 17,
@@ -479,37 +481,30 @@ export function TimelineChart(props: { timeline: Timeline; liveColor: string; to
 
 // ---- Review and done -------------------------------------------------------
 
-/**
- * One baseline row: each number with its caption beside it, in the sunk box.
- * The row is measured, not the card: from 480 the captions name the whole fact
- * and hairlines divide the clusters; from 300 they stay short and packed;
- * below that they wrap between clusters, never inside one, so a number or a
- * price does not ellipsize. Until a width arrives the short row is used.
- */
+/** Wide summaries divide the row equally among visible tiles. Compact tiles wrap as a group. */
 export function SummaryTiles(props: { tiles: SummaryReadout[]; tokens: TaskTokens; touch: boolean }) {
   const { tokens } = props;
   const colors = detailColors(tokens);
   const [width, onLayout] = useWidth();
   const wide = width >= 480;
-  const wrap = width > 0 && width < 300;
   return (
     <View
       testID="detail-summary"
       onLayout={onLayout}
       style={{
         flexDirection: "row",
-        alignItems: "baseline",
-        flexWrap: wrap ? "wrap" : "nowrap",
+        alignItems: wide ? "stretch" : "baseline",
+        flexWrap: wide ? "nowrap" : "wrap",
         // Wrapped rows space by row only; a wrapped cluster keeps its own line.
-        rowGap: wrap ? 4 : 0,
+        rowGap: 4,
         columnGap: 0,
-        justifyContent: wide ? "space-between" : "flex-start",
+        justifyContent: "flex-start",
         borderWidth: 1,
         borderColor: tokens.border,
         borderRadius: 10,
         backgroundColor: colors.sunk,
         paddingVertical: 7,
-        paddingHorizontal: 12,
+        paddingHorizontal: wide ? 0 : 12,
       }}
     >
       {props.tiles.map((tile, index) => (
@@ -524,7 +519,10 @@ export function SummaryTiles(props: { tiles: SummaryReadout[]; tokens: TaskToken
             alignItems: "baseline",
             gap: 6,
             flexShrink: 0,
-            marginRight: wide || index === props.tiles.length - 1 ? 0 : 14,
+            maxWidth: "100%",
+            ...(wide
+              ? { flexBasis: 0, flexGrow: 1, minWidth: 0, paddingHorizontal: 12, justifyContent: "center" }
+              : { marginRight: index === props.tiles.length - 1 ? 0 : 14 }),
           }}
         >
           <Text
@@ -538,14 +536,13 @@ export function SummaryTiles(props: { tiles: SummaryReadout[]; tokens: TaskToken
           >
             {tile.value ?? "—"}
           </Text>
-          <Text style={{ fontSize: F.sm, lineHeight: HOST_LINE.sm, color: tokens.foregroundMuted }}>
+          <Text style={{ fontSize: F.sm, lineHeight: HOST_LINE.sm, color: tokens.foregroundMuted, flexShrink: 1 }}>
             {monoFigures(wide ? tile.wide : tile.short)}
           </Text>
-          {/* The rule belongs to the cluster it follows, so space-between divides clusters, not rules. */}
           {wide && index < props.tiles.length - 1 ? (
             <View
               testID="detail-summary-rule"
-              style={{ width: 1, height: 12, marginLeft: 16, alignSelf: "center", backgroundColor: tokens.border }}
+              style={{ position: "absolute", right: 0, top: "50%", marginTop: -6, width: 1, height: 12, backgroundColor: tokens.border }}
             />
           ) : null}
         </View>
@@ -555,30 +552,31 @@ export function SummaryTiles(props: { tiles: SummaryReadout[]; tokens: TaskToken
 }
 
 /** A hairline-outlined pill: a lead (dot, icon, mark) and its text. */
-export function Chip(props: { tokens: TaskTokens; lead?: React.ReactNode; text: string; tip: string; renderText?(text: string): React.ReactNode; muted?: boolean; compact?: boolean; height: number; font: number; testID?: string }) {
+export function Chip(props: { tokens: TaskTokens; lead?: React.ReactNode; text: string | null; suffix?: string; accessibilityLabel?: string; colors?: { background: string; text: string } | null; tip: string; renderText?(text: string): React.ReactNode; muted?: boolean; compact?: boolean; height: number; font: number; testID?: string }) {
   // Grows with the text size like the card's other controls, so larger text stays inside the pill.
   const height = taskControlHeight(props.height, useTasksFontScale());
   const { hovered, hoverProps } = useHover();
-  const press = usePressCue(hovered);
-  const reduced = useReducedMotion();
-  const lift = surfaceLift(hovered, press.pressed, reduced, "control", press.input);
+  const iconOnly = props.text === null && !props.suffix;
+  const textStyle = {
+    fontSize: props.font,
+    lineHeight: Math.round(props.font * 1.25),
+    color: props.colors?.text ?? (props.muted ? props.tokens.foregroundMuted : props.tokens.foreground),
+  };
   return (
     <Pressable
       testID={props.testID}
+      accessibilityLabel={props.accessibilityLabel}
       {...hoverProps}
       {...tipProps(props.tip)}
-      onPressIn={press.onPressIn}
-      onPressOut={press.onPressOut}
-      onTouchStart={press.onTouchStart}
-      onTouchMove={press.onTouchMove}
-      onTouchEnd={press.onTouchEnd}
-      onTouchCancel={press.onTouchCancel}
-      style={{ height, minWidth: height, maxWidth: "100%", paddingHorizontal: props.compact ? 9 : 8, borderRadius: height / 2, borderWidth: StyleSheet.hairlineWidth, backgroundColor: props.tokens.card.background, ...liftStyle(props.tokens, lift, { border: props.tokens.card.pillBorder }), flexDirection: "row", alignItems: "center", justifyContent: "center", gap: props.compact ? 6 : 5, ...scaleStyle(lift.scale), ...webTransition }}
+      style={({ pressed }) => ({ height, minWidth: height, maxWidth: "100%", paddingHorizontal: iconOnly ? 0 : props.compact ? 9 : 8, borderRadius: height / 2, borderWidth: StyleSheet.hairlineWidth, borderColor: props.tokens.card.pillBorder, backgroundColor: hoverFill(props.colors?.background ?? props.tokens.card.background, props.tokens.foreground, hovered, pressed), flexDirection: "row", alignItems: "center", justifyContent: "center", gap: props.compact ? 6 : 5, ...webTransition })}
     >
       {props.lead}
-      <Text numberOfLines={1} style={{ fontSize: props.font, lineHeight: Math.round(props.font * 1.25), flexShrink: 1, color: props.muted ? props.tokens.foregroundMuted : props.tokens.foreground }}>
-        {props.renderText ? props.renderText(props.text) : props.text}
-      </Text>
+      {props.text !== null ? (
+        <Text numberOfLines={1} style={[textStyle, { flexShrink: 1 }]}>
+          {props.renderText ? props.renderText(props.text) : props.text}
+        </Text>
+      ) : null}
+      {props.suffix ? <Text numberOfLines={1} style={[textStyle, { flexShrink: 0 }]}>{props.suffix}</Text> : null}
     </Pressable>
   );
 }

@@ -1,3 +1,5 @@
+import { transformToolCall } from "../../client/tools/transform";
+import { readPermission } from "../../client/tools/agent-status";
 import { describe, expect, it } from "vitest";
 import { classifyTool, type ToolCallPayload, type ToolKind } from "../../client/tools/classify";
 
@@ -115,6 +117,47 @@ describe("classifyTool", () => {
     expect(view.durationMs).toBe(2500);
     // A grep reports milliseconds already; that figure stays.
     expect(classifyTool(call("Glob", { type: "search", query: "*.ts", durationMs: 12, durationSeconds: 9 })).durationMs).toBe(12);
+  });
+
+  it("reads OpenCode's websearch, which the daemon passes on as an unknown tool, as a web search", () => {
+    const output = [
+      "## [View · React Native](https://reactnative.dev/docs/view)",
+      "Published: 2025-01-01T00:00:00.000Z",
+      "",
+      "Body text with an inline [link](https://noise.dev/x) that is not a hit.",
+      "",
+      "## [Understanding React Native&#39;s onLayout](https://picostitch.com/blog/onlayout)",
+      "",
+      "More text.",
+    ].join("\n");
+    const view = classifyTool(call("websearch", { type: "unknown", input: { query: "react native onLayout" }, output }));
+    expect(view.tool).toBe("search");
+    expect(view.search?.toolName).toBe("web_search");
+    expect(view.search?.query).toBe("react native onLayout");
+    expect(view.search?.webResults).toEqual([
+      { title: "View · React Native", url: "https://reactnative.dev/docs/view" },
+      { title: "Understanding React Native's onLayout", url: "https://picostitch.com/blog/onlayout" },
+    ]);
+    expect(view.search?.content).toBeUndefined();
+  });
+
+  it("reads an Oh My Pi web search's numbered hits as its results", () => {
+    const content = "Note: answered by Exa\n[1] View · React Native\n    https://reactnative.dev/docs/view\n[2] N/A\n    https://example.dev/a";
+    const view = classifyTool(call("web_search", { type: "search", query: "onLayout", toolName: "web_search", content }));
+    expect(view.search?.webResults).toEqual([
+      { title: "View · React Native", url: "https://reactnative.dev/docs/view" },
+      { title: "https://example.dev/a", url: "https://example.dev/a" },
+    ]);
+    expect(view.search?.content).toBeUndefined();
+    // Hits the daemon reported keep the row free of the text that repeats them.
+    const reported = classifyTool(call("web_search", { type: "search", query: "onLayout", toolName: "web_search", content,
+      webResults: [{ title: "View", url: "https://reactnative.dev/docs/view" }] }));
+    expect(reported.search?.webResults).toEqual([{ title: "View", url: "https://reactnative.dev/docs/view" }]);
+    expect(reported.search?.content).toBeUndefined();
+    // A grep's output is never read as links, whatever it holds.
+    const grep = classifyTool(call("Grep", { type: "search", query: "x", toolName: "grep", content }));
+    expect(grep.search?.webResults).toBeUndefined();
+    expect(grep.search?.content).toBe(content);
   });
 
   it("splits Codex's `server.tool` MCP name and unwraps its result", () => {
@@ -292,4 +335,26 @@ describe("classifyTool", () => {
       "completed",
     );
   });
+});
+
+describe("host MCP identity", () => {
+  it.each(["read", "search", "mcp__old__lookup", "create_agent"])("prefers structured identity over %s", (name) => {
+    const mcp = { server: "acme__docs", tool: "findDocs" };
+    const item = { type: "tool_call", callId: "t", status: "completed", name, mcp, error: null,
+      detail: { type: "unknown", input: { q: "abc" }, output: "ok" } } as const;
+    const data = transformToolCall({ item, phase: "complete" })!.items[0]!.data as unknown as ToolCallPayload;
+    expect(classifyTool(data)).toMatchObject({ tool: "mcp", mcp: { ...mcp, arguments: { q: "abc" }, result: "ok" } });
+  });
+
+  it("keeps the permission target and descriptive prompt", () => {
+    const request = { kind: "tool", name: "search", mcp: { server: "docs", tool: "lookup" } };
+    expect(readPermission(request)).toMatchObject({ name: "search", title: "docs / lookup" });
+    expect(readPermission({ ...request, title: "Read private documents?" }).title).toBe("Read private documents?");
+  });
+});
+
+it("preserves the text of an ACP MCP answer with a generic display label", () => {
+  const mcp = { server: "docs", tool: "lookup" };
+  const view = classifyTool(call("other", { type: "plain_text", label: "Lookup", text: "Found it" }, { mcp }));
+  expect(view).toMatchObject({ tool: "mcp", mcp: { ...mcp, result: "Found it" } });
 });

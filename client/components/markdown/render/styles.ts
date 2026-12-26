@@ -5,9 +5,10 @@
  */
 import { StyleSheet } from "react-native";
 import type { TextStyle, ViewStyle } from "react-native";
-import { mix, radiusV2, space, withAlpha, type ExtendedThemeTokens } from "../../theme-tokens";
+import { mix, mixBorder, radiusV2, space, withAlpha, type ExtendedThemeTokens } from "../../theme-tokens";
 import { hairline } from "../../../ui/tokens/platform";
-import { even, proseScale } from "../../../ui/tokens/typography";
+import { even, proseScale, TYPE } from "../../../ui/tokens/typography";
+import { CODE_HEADER_HEIGHT } from "../../syntax-highlight";
 import { selectableSurface, unselectable } from "../../selection";
 
 /**
@@ -43,7 +44,6 @@ export interface VariantMetrics {
   codeSize: number;
   tableGap: number;
   columnMin: number;
-  columnMax: number;
   glyphSize: number;
   codeCompact: boolean;
   /** Line numbers on fenced code of at least this many lines; 0 for never. */
@@ -97,7 +97,6 @@ export function variantMetrics(
       codeSize: scale.small.size,
       tableGap: space.lg,
       columnMin: 64,
-      columnMax: 320,
       glyphSize: 14,
       codeCompact: false,
       codeLineNumbersFrom: 4,
@@ -121,7 +120,6 @@ export function variantMetrics(
       codeSize: scale.small.size,
       tableGap: space.md,
       columnMin: 48,
-      columnMax: 240,
       glyphSize: 12,
       codeCompact: true,
       codeLineNumbersFrom: 0,
@@ -146,7 +144,6 @@ export function variantMetrics(
       codeSize: size - 1,
       tableGap: space.md,
       columnMin: 52,
-      columnMax: 280,
       glyphSize: 12,
       codeCompact: false,
       codeLineNumbersFrom: 0,
@@ -188,6 +185,7 @@ export const MOBILE_BULLET_GAP = 2;
 // table column is measured, and matched by the cell's padding so a chip never
 // sits against the column edge.
 export const CODE_CHIP_PADDING = 4;
+export const MENTION_CHIP_PADDING = 5;
 export const TABLE_CELL_PADDING = 6;
 // A row is a line of text, not a list row: at 8 above and below, a table of
 // body-size cells read a size larger than the prose around it.
@@ -200,12 +198,15 @@ export const TABLE_DIVIDER_WIDTH = 1;
  * remainder keeps the indicator clear of the table border.
  */
 export const TABLE_SCROLL_GUTTER = space.lg;
+/** How far the table's scroller pulls the next block up into that gutter. */
+export const TABLE_SCROLL_PULL = space.sm;
 
 /** Every style the renderer draws with, so callers never infer it from the builder. */
 export interface MarkdownStyles {
   root: ViewStyle;
   insight: ViewStyle;
   insightHeader: ViewStyle;
+  insightBody: ViewStyle;
   insightTitle: TextStyle;
   insightList: ViewStyle;
   headingBlock: ViewStyle;
@@ -256,6 +257,10 @@ export interface MarkdownStyles {
   codeSpan: TextStyle;
   /** `codeSpan` inside a heading or `strong`: the run's own weight. */
   codeSpanBold: TextStyle;
+  /** Feishu `<at ...>Name</at>` mention pill (web) or accented span (native). */
+  mention: TextStyle;
+  /** `mention` inside a heading or `strong`: keeps the run's weight. */
+  mentionBold: TextStyle;
   link: TextStyle;
   /** Added with marked: the one-line summary of a folded code block. */
   codeSummary: ViewStyle;
@@ -269,18 +274,21 @@ export interface MarkdownStyles {
 const stylesCache = new Map<string, MarkdownStyles>();
 const STYLES_CACHE_LIMIT = 64;
 
+export type MarkdownTextTone = "default" | "user" | "warning";
+
 export function buildStyles(
   tokens: ExtendedThemeTokens,
   variant: MarkdownVariant,
   metrics: VariantMetrics,
   quiet = false,
+  tone: MarkdownTextTone = "default",
 ): MarkdownStyles {
   const rule = hairline(tokens.platform);
   const key = JSON.stringify([
     tokens.platform, tokens.fontUi, tokens.fontMono, tokens.foreground, tokens.foregroundMuted,
-    tokens.accent, tokens.codeInline, tokens.isDark,
-    tokens.v2.surface1, tokens.v2.surface2, tokens.v2.border, tokens.v2.borderSubtle,
-    variant, metrics, quiet, rule,
+    tokens.warning, tokens.warningBg, tokens.accent, tokens.accentBg, tokens.link, tokens.codeInline, tokens.isDark,
+    tokens.v2.surface1, tokens.v2.surface2, tokens.v2.surfaceCode, tokens.v2.border, tokens.v2.borderSubtle,
+    variant, metrics, quiet, tone, rule,
   ]);
   const cached = stylesCache.get(key);
   if (cached) {
@@ -291,7 +299,9 @@ export function buildStyles(
   const bodyFont = metrics.mono ? tokens.fontMono : tokens.fontUi;
   const [size1, size2, size3, size4] = metrics.headingSizes;
   const [lead1, lead2, lead3, lead4] = metrics.headingLineHeights;
-  const text = quiet ? tokens.foregroundMuted : tokens.foreground;
+  // Preserve alpha in custom themes as well as the built-in opaque colours.
+  const prose = tone === "default" ? mixBorder(tokens.foreground, tokens.foregroundMuted, 0.3) : tokens.foreground;
+  const text = tone === "warning" ? tokens.warning : quiet ? tokens.foregroundMuted : prose;
   // The terminal variant's headings are body size, so the accent on h1 and
   // the hash run carry the hierarchy that size cannot.
   const topColor = variant === "terminal" ? tokens.accent : text;
@@ -319,7 +329,7 @@ export function buildStyles(
           // dark grey by default.
           fontFamily: tokens.fontMono,
           fontSize: metrics.codeSize,
-          color: quiet ? text : tokens.codeInline,
+          color: quiet || tone === "warning" ? text : tokens.codeInline,
         };
   // A step under the body and in grey, SF Mono reads thinner than the prose
   // around it until semibold; medium was still too light on a phone.
@@ -327,35 +337,67 @@ export function buildStyles(
   const codeSpanWeight: TextStyle["fontWeight"] = web ? undefined : "600";
   const codeSpan: TextStyle =
     codeSpanWeight === undefined ? codeBase : { ...codeBase, fontWeight: codeSpanWeight };
+  const mentionColor = tone === "warning" ? tokens.warning : quiet ? tokens.foregroundMuted : tokens.link;
+  const mentionBase: TextStyle =
+    web
+      ? {
+          fontFamily: bodyFont,
+          fontSize: metrics.bodySize,
+          backgroundColor: quiet ? tokens.v2.surface2 : withAlpha(mentionColor, tokens.isDark ? 0.18 : 0.1),
+          borderRadius: radiusV2.chip,
+          paddingHorizontal: MENTION_CHIP_PADDING,
+          paddingVertical: 1,
+          color: mentionColor,
+        }
+      : {
+          // Native nested Text cannot carry horizontal padding or border radius
+          // without painting a full line-box slab; distinguish mentions by colour
+          // and medium/semibold weight, matching inline code and links.
+          fontFamily: bodyFont,
+          fontSize: metrics.bodySize,
+          color: mentionColor,
+        };
+  const mention: TextStyle = { ...mentionBase, fontWeight: "500" };
+  const mentionBold: TextStyle = mentionBase;
 
   const styles = StyleSheet.create({
     root: {
       ...selectableSurface,
       width: "100%",
       gap: metrics.blockGap,
+      ...(tone === "warning" ? {
+        backgroundColor: tokens.warningBg,
+        borderRadius: radiusV2.block,
+        padding: space.md,
+      } : {}),
     },
     insight: {
       minWidth: 0,
-      borderWidth: 1,
-      borderColor: tokens.v2.border,
       borderRadius: radiusV2.block,
-      backgroundColor: tokens.v2.surface1,
-      padding: space.md,
-      gap: space.sm,
+      backgroundColor: tokens.v2.surfaceCode,
+      overflow: "hidden",
     },
     insightHeader: {
       flexDirection: "row",
       alignItems: "center",
       justifyContent: "space-between",
       gap: space.sm,
+      height: CODE_HEADER_HEIGHT,
+      paddingLeft: space.md,
+      paddingRight: space.xs,
+    },
+    insightBody: {
+      paddingHorizontal: space.md,
+      paddingTop: 2,
+      paddingBottom: space.sm,
+      gap: metrics.blockGap,
     },
     insightTitle: {
       flexShrink: 1,
-      fontFamily: bodyFont,
-      fontSize: metrics.bodySize,
-      lineHeight: metrics.bodyLineHeight,
-      fontWeight: "600",
-      color: quiet ? tokens.foregroundMuted : tokens.foreground,
+      fontFamily: tokens.fontUi,
+      fontSize: TYPE.caption.size,
+      lineHeight: TYPE.caption.lineHeight,
+      color: tokens.foregroundMuted,
     },
     insightList: {
       gap: Math.max(space.sm, metrics.itemGap),
@@ -424,10 +466,10 @@ export function buildStyles(
     indent2: { marginLeft: metrics.indentStep * 2 },
     indent3: { marginLeft: metrics.indentStep * 3 },
     markerBullet: {
-      width: metrics.markerWidth + (web ? -6 : MOBILE_BULLET_GAP),
+      width: metrics.markerWidth - 6,
       flexShrink: 0,
       fontFamily: bodyFont,
-      fontSize: web ? metrics.bodySize : Math.round(metrics.bodySize * 0.75),
+      fontSize: web ? metrics.bodySize : Math.round(metrics.bodySize * 0.75) - (variant === "document" ? 1 : 0),
       lineHeight: metrics.bodyLineHeight,
       color: tokens.foregroundMuted,
       ...unselectable,
@@ -489,7 +531,7 @@ export function buildStyles(
     },
     tableScroll: {
       alignSelf: "stretch",
-      marginBottom: -space.sm,
+      marginBottom: -TABLE_SCROLL_PULL,
     },
     tableContent: {
       paddingRight: space.xs,
@@ -513,7 +555,7 @@ export function buildStyles(
       borderBottomColor: tokens.v2.borderSubtle,
     },
     tableRowAlternate: {
-      backgroundColor: withAlpha(tokens.foreground, tokens.isDark ? 0.045 : 0.04),
+      backgroundColor: tokens.row.stripe,
     },
     tableRowLast: {
       borderBottomWidth: 0,
@@ -557,9 +599,14 @@ export function buildStyles(
     // Inside bold (a heading, `strong`) the span keeps the run's weight; the
     // medium above would make it lighter than the words around it.
     codeSpanBold: codeBase,
+    mention,
+    mentionBold,
+    // No underline: the colour, the weight (and, for a web address, the
+    // site's favicon) mark a link; a pointer gets a dashed underline on hover
+    // (`link-hover.ts`).
     link: {
-      color: tokens.accent,
-      textDecorationLine: "underline",
+      color: tokens.link,
+      fontWeight: "600",
     },
     listItemBody: {
       flex: 1,

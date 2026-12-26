@@ -1,18 +1,9 @@
 import React, { type ReactNode } from "react";
 import { View, type StyleProp, type ViewStyle } from "react-native";
-import { Icon } from "@getpaseo/plugin/client/react-native";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { TaskText as Text, HOST_FONT as F, HOST_LINE } from "../typography";
-import type { BoardController } from "./use-board";
 import { HAIRLINE } from "./board-style";
-
-export function offlineHostLabels(board: Pick<BoardController, "hosts" | "selectedHostIds" | "hostStates">): string | null {
-  if (!board.hosts?.length || !board.hostStates?.length || !board.selectedHostIds?.length) return null;
-  const selected = new Set(board.selectedHostIds);
-  const inScope = board.hostStates.filter((h) => selected.has(h.serverId));
-  if (inScope.length === 0 || inScope.some((h) => h.connectionStatus === "online")) return null;
-  return inScope.map((h) => h.label).join(", ");
-}
 
 /** The phone's empty-state design, shared by every board layout and host theme. */
 export function BoardEmptyState(props: {

@@ -18,6 +18,8 @@ export interface TasksSettingsStrings {
   enabledConfirmHint: string;
   openBoard: string;
   openShortcut: string;
+  hostShortcutHint: string;
+  useHostShortcut: string;
   shortcutHint: string;
   shortcutRecord: string;
   shortcutRecording: string;
@@ -43,8 +45,6 @@ export interface TasksSettingsStrings {
   fields: Record<CardField, string>;
   moduleReset: (module: string) => string;
   moduleResetHint: string;
-  moduleResetAction: (module: string) => string;
-  moduleResetConfirm: (module: string) => string;
   moduleResetConfirmHint: string;
   labelLimit: string;
   labelLimits: Record<LabelLimit, string>;
@@ -59,6 +59,8 @@ export interface TasksSettingsStrings {
   showSubtasks: string;
   showSubtasksHint: string;
   showSubtasksTips: ReadonlyArray<{ label: string; text: string }>;
+  autoCollapseEmptyLanes: string;
+  autoCollapseHint: string;
   showArchived: string;
   showArchivedHint: string;
   showEmptyGroups: string;
@@ -69,13 +71,15 @@ export interface TasksSettingsStrings {
   laneWidthHint: string;
   laneWidths: Record<LaneWidth, string>;
   sidebarTitle: string;
+  sidebarStyle: string;
+  sidebarStyleHint: string;
+  sidebarStyles: Record<"overview" | "classic", string>;
   sidebarCount: string;
+  sidebarCountHint: string;
   sidebarCounts: Record<SidebarCount, string>;
   resetTitle: string;
   reset: string;
   resetHint: string;
-  resetAction: string;
-  resetConfirm: string;
   resetConfirmHint: string;
   resetCancel: string;
   /** The cancel row's own label, so it does not repeat its button's "Cancel". */
@@ -97,6 +101,8 @@ export const TASKS_SETTINGS_STRINGS: Readonly<Record<TasksLanguage, TasksSetting
     enabledConfirmHint: "Leave Settings to see it, or open the board from here.",
     openBoard: "Open board",
     openShortcut: "Quickly open the Tasks board",
+    hostShortcutHint: "With Tasks enabled, change or clear Open Tasks in Paseo → Settings → Shortcuts.",
+    useHostShortcut: "Manage in Paseo",
     shortcutHint: "Works while Paseo is focused and Tasks is enabled. Saved on this device only. Choose a combination not used by Paseo or your system.",
     shortcutRecord: "Change shortcut",
     shortcutRecording: "Press a key with Command, Ctrl or Option / Alt. Escape cancels.",
@@ -120,8 +126,6 @@ export const TASKS_SETTINGS_STRINGS: Readonly<Record<TasksLanguage, TasksSetting
     fieldsHint: "What each card shows. Phones keep the essentials whatever is picked here.",
     moduleReset: (module) => `Reset ${module} settings`,
     moduleResetHint: "Only settings in this section will be restored.",
-    moduleResetAction: (module) => `Reset ${module}`,
-    moduleResetConfirm: (module) => `Confirm reset ${module}`,
     moduleResetConfirmHint: "This restores only this section's settings to their defaults.",
     fields: {
       provider: "Agent brand mark",
@@ -154,22 +158,26 @@ export const TASKS_SETTINGS_STRINGS: Readonly<Record<TasksLanguage, TasksSetting
     showSubtasks: "Show subtasks",
     showSubtasksTips: [{ label: "Visibility", text: "When off, running, waiting and failed subtasks still show in their lane, unless their parent’s card is there too." }, { label: "Storage", text: "Saved on this device only." }],
     showSubtasksHint: "When off, running, waiting and failed subtasks still show in their lane, unless their parent's card is there too. Saved on this device only.",
+    autoCollapseEmptyLanes: "Auto-collapse empty lanes",
+    autoCollapseHint: "Empty lanes reopen when a task appears. Manually opened lanes collapse after 5 seconds if still empty. Saved on this device only.",
     showArchived: "Show the archived lane",
     showArchivedHint: "Saved on this device only. A lane after Done with archived tasks and those of archived workspaces, in the same time window.",
     showEmptyGroups: "Show all",
-    showEmptyGroupsTips: [{ label: "Visibility", text: "The filters and the sidebar list every Agent, project, workspace and label in Paseo, with 0 where the board has none, including Done and Archived." }, { label: "Storage", text: "Saved on this device only." }],
-    showEmptyGroupsHint: "The filters and the sidebar list every Agent, project, workspace and label in Paseo, with 0 where the board has none, including Done and Archived. Saved on this device only.",
+    showEmptyGroupsTips: [{ label: "Visibility", text: "The filters and the sidebar list every Agent, label, project and workspace in Paseo, with 0 where the board has none, including Done and Archived." }, { label: "Storage", text: "Saved on this device only." }],
+    showEmptyGroupsHint: "The filters and the sidebar list every Agent, label, project and workspace in Paseo, with 0 where the board has none, including Done and Archived. Saved on this device only.",
     laneWidth: "Lane width",
     laneWidthHint: "Saved on this device only. On desktop, web and tablets. Phones show one lane at a time.",
     laneWidths: { narrow: "Narrow", default: "Default", wide: "Wide" },
     sidebarTitle: "Sidebar",
+    sidebarStyle: "Sidebar style",
+    sidebarStyleHint: "Saved on this device only. Overview keeps task history loaded even when the board is closed.",
+    sidebarStyles: { overview: "Overview", classic: "Classic" },
     sidebarCount: "Sidebar entry count",
+    sidebarCountHint: "Saved on this device only. Defaults to hidden on phones to avoid background subscriptions while the board is closed.",
     sidebarCounts: { all: "Waiting · Running · Review", "input-only": "Waiting only", none: "Hidden" },
     resetTitle: "Reset",
     reset: "Restore the Tasks defaults",
     resetHint: "Restore card, board and sidebar options. The board switch and automatic titles are unchanged.",
-    resetAction: "Restore",
-    resetConfirm: "Restore now",
     resetConfirmHint: "This restores card, board and sidebar options to their defaults.",
     resetCancel: "Cancel",
     resetKeep: "Keep the current options",
@@ -188,6 +196,8 @@ export const TASKS_SETTINGS_STRINGS: Readonly<Record<TasksLanguage, TasksSetting
     enabledConfirmHint: "退出设置即可看到，也可以直接从这里打开看板。",
     openBoard: "打开看板",
     openShortcut: "快速打开任务面板",
+    hostShortcutHint: "启用看板后，可在 Paseo 设置 → 快捷键中修改或清除「打开任务」的快捷键。",
+    useHostShortcut: "改用 Paseo 管理",
     shortcutHint: "Paseo 窗口有焦点且任务看板启用时生效，仅保存在当前设备。请选择未被 Paseo 或系统占用的组合键。",
     shortcutRecord: "修改快捷键",
     shortcutRecording: "请按下包含 Command、Ctrl 或 Option / Alt 的组合键；Esc 取消。",
@@ -211,8 +221,6 @@ export const TASKS_SETTINGS_STRINGS: Readonly<Record<TasksLanguage, TasksSetting
     fieldsHint: "每张卡片显示哪些信息。手机上始终保留最关键的几项。",
     moduleReset: (module) => `恢复「${module}」默认设置`,
     moduleResetHint: "只恢复本组设置，不影响其他组。",
-    moduleResetAction: (module) => `恢复${module}`,
-    moduleResetConfirm: (module) => `确认恢复${module}`,
     moduleResetConfirmHint: "这只会把本组设置恢复为默认值。",
     fields: {
       provider: "Agent 品牌标识",
@@ -245,22 +253,26 @@ export const TASKS_SETTINGS_STRINGS: Readonly<Record<TasksLanguage, TasksSetting
     showSubtasks: "显示子任务",
     showSubtasksTips: [{ label: "显示范围", text: "关闭后，运行中、待输入和失败的子任务仍会显示，除非父任务在同一泳道。" }, { label: "保存位置", text: "仅保存在当前设备。" }],
     showSubtasksHint: "关闭后，运行中、待输入和失败的子任务仍会显示，除非父任务在同一泳道。仅保存在当前设备。",
+    autoCollapseEmptyLanes: "自动折叠空泳道",
+    autoCollapseHint: "有任务时自动展开。手动展开后，若 5 秒内仍为空则再次折叠。仅保存在当前设备。",
     showArchived: "显示已归档泳道",
     showArchivedHint: "在已完成之后显示归档任务，时间窗口与已完成相同。仅保存在当前设备。",
     showEmptyGroups: "显示全部",
-    showEmptyGroupsTips: [{ label: "显示范围", text: "筛选菜单和侧栏也显示看板上没有任务的 Agent、项目、工作区和标签，已完成和已归档计入。" }, { label: "保存位置", text: "仅保存在当前设备。" }],
-    showEmptyGroupsHint: "筛选菜单和侧栏也显示看板上没有任务的 Agent、项目、工作区和标签，已完成和已归档计入。仅保存在当前设备。",
+    showEmptyGroupsTips: [{ label: "显示范围", text: "筛选菜单和侧栏也显示看板上没有任务的 Agent、标签、项目和工作区，已完成和已归档计入。" }, { label: "保存位置", text: "仅保存在当前设备。" }],
+    showEmptyGroupsHint: "筛选菜单和侧栏也显示看板上没有任务的 Agent、标签、项目和工作区，已完成和已归档计入。仅保存在当前设备。",
     laneWidth: "泳道宽度",
     laneWidthHint: "用于桌面和非手机布局；仅保存在当前设备。",
     laneWidths: { narrow: "紧凑", default: "默认", wide: "宽松" },
     sidebarTitle: "侧边栏",
+    sidebarStyle: "侧边栏样式",
+    sidebarStyleHint: "仅保存在当前设备。使用新版概览时，即使看板已关闭，侧边栏仍会加载历史任务。",
+    sidebarStyles: { overview: "新版概览", classic: "旧版计数" },
     sidebarCount: "侧边栏入口计数",
+    sidebarCountHint: "仅保存在当前设备。手机端默认不显示，以减少看板关闭时的后台订阅流量。",
     sidebarCounts: { all: "待输入 · 运行中 · 待查看", "input-only": "只显示待输入", none: "不显示" },
     resetTitle: "恢复",
     reset: "恢复任务看板默认设置",
     resetHint: "恢复卡片、看板和侧栏选项；看板开关和自动标题设置不变。",
-    resetAction: "恢复",
-    resetConfirm: "确认恢复",
     resetConfirmHint: "这会把卡片、看板和侧栏选项恢复为默认值。",
     resetCancel: "取消",
     resetKeep: "保留当前选项",

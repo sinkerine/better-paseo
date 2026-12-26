@@ -1,31 +1,30 @@
+import { pluginRoot } from "../../components/focus-ring";
+import { SHEET_SURFACE_INSET, SHEET_SURFACE_PADDING } from "../../ui/tokens/sheet";
 import React, { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Platform, Pressable, StyleSheet, View, useWindowDimensions } from "react-native";
-import { Icon, Modal, copyText, useToast } from "@getpaseo/plugin/client/react-native";
+import { Pressable, StyleSheet, View } from "react-native";
+import { Icon, Modal, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { CascadeMenu, MENU, type MenuSection } from "../board/menu";
-import { layoutMenu, MENU_EDGE } from "../board/menu-model";
+import { MENU, type MenuItem, type MenuSection } from "../../ui/menu/cascade-menu";
+import { MENU_FOCUS, menuKeyReducer, selectableItems } from "../../ui/menu/menu-model";
 import { TaskText as Text, TasksTypography, HOST_FONT as F, HOST_LINE, useTasksFontScale, taskControlHeight } from "../typography";
-import { openPointLayer } from "../../web";
 import { getEnhancerPreferences } from "../../preferences";
 import { copiedToast, toolbarLabel } from "../../i18n/toolbar-strings";
 import { COPY_FAILED_MESSAGE } from "../../ui/copy-controller";
-import type { PaseoApi } from "@getpaseo/client";
-import type { TaskCard } from "../model";
-import { rawAgentId } from "../host-id";
-import { useHostRpc } from "../host-rpc";
+import { canFocusHost, remoteCard, type TaskCard } from "../model";
 import type { CardFilterKind, CardFilterState } from "../board/filter-options";
 import { cardStrings } from "./strings";
 import { TaskRenameDialog } from "./rename-dialog";
 import { taskOperationIssue } from "../availability";
 import { taskIssueText } from "./availability-tag";
 import type { TaskOperation } from "../../../shared/task-availability";
-import { CardMenuPopover } from "./card-menu-popover";
+import { PointMenu } from "../../ui/menu/point-menu";
 import { UnreadIcon } from "./unread-icon";
 
 export const CARD_MENU_WIDTH = 280;
 
 export interface CardMenuActions {
   open?(): void;
+  focusHost?(): void;
   rename?(): void;
   autoTitle?(): void;
   autoTitlePending?: boolean;
@@ -38,8 +37,6 @@ export interface CardMenuActions {
   copy(text: string, label: string): void;
   /** The board's Filter rows: which apply to this card and are on, and choosing one. */
   filters?: { state: CardFilterState; select(by: CardFilterKind): void };
-  /** Multi-host: filter the board to this card's host. */
-  filterHost?: { checked: boolean; onSelect(): void };
   /** Present only while the card can be stopped. */
   stop?(withChildren: boolean): void;
   /** A parent's running and waiting subtasks: Stop gets "only this / with subtasks". */
@@ -53,7 +50,7 @@ export interface CardMenuActions {
   /** The menu icon colour. The leading callback is handed the row's fill, not this. */
   iconColor?: string;
   unarchive?(): void;
-  /** A done task: Archive, as Paseo's own. */
+  /** A task in review or done: Archive, as Paseo's own. */
   archive?(): void;
 }
 
@@ -65,51 +62,45 @@ export interface CardMenuActions {
  * Mark unread, Unarchive, Archive). A copy whose value the card lacks is left out, so
  * is a write the task cannot take, and so is an empty group.
  */
-export function cardMenuSections(card: TaskCard, strings: ReturnType<typeof cardStrings>, actions: CardMenuActions): MenuSection[] {
+export function cardMenuSections(card: TaskCard, strings: ReturnType<typeof cardStrings>, given: CardMenuActions): MenuSection[] {
+  // Another host's task on the all-hosts board: renames, titles and marks
+  // go through this plugin's server, which only knows its own host.
+  const actions = remoteCard(card) ? { ...given, rename: undefined, autoTitle: undefined, read: undefined, unread: undefined, stop: undefined } : given;
   const location = card.location;
   const copies: [key: string, label: string, toast: string, icon: string, shortcut: string, text: string | null][] = [
     // A provider subagent's id is its tool call's, not a session's.
-    ["copy-id", strings.copySessionId, "Copy session ID", "Hash", "I", card.subagent ? null : rawAgentId(card)],
+    ["copy-id", strings.copySessionId, "Copy session ID", "Hash", "I", card.subagent ? null : card.id],
     ["copy-title", strings.copyTitle, "Copy title", "Type", "C", card.title.trim() || null],
     ["copy-workspace", strings.copyWorkspace, "Copy workspace name", "Folder", "W", location.workspaceTitle ?? location.workspaceName],
     ["copy-project", strings.copyProject, "Copy project name", "Box", "P", location.projectName],
   ];
   const stop = actions.stop;
   const filters = actions.filters;
-  // Each row's second line names the value it filters to.
+  // Each row's second line names the value it filters to. Labels are not a
+  // card filter; the rest stay in FILTER_GROUP_ORDER (Agent, project, workspace).
   const filterRows: [CardFilterKind, string, string, string, string | null][] = [
     ["agent", strings.filterAgent, "Bot", "G", card.providerLabel || card.provider],
     ["project", strings.filterProject, "Box", "P", location.projectName],
     ["workspace", strings.filterWorkspace, "Folder", "W", location.workspaceTitle ?? location.workspaceName ?? location.branch],
   ];
-  const filterItems = [
-    ...(actions.filterHost && card.hostLabel
-      ? [{
-          key: "filter-host",
-          label: strings.filterHost,
-          icon: "Server",
-          shortcut: "H",
-          detail: card.hostLabel,
-          checked: actions.filterHost.checked,
-          onSelect: actions.filterHost.onSelect,
-        }]
-      : []),
-    ...(filters
-      ? filterRows.flatMap(([by, label, icon, shortcut, detail]) => {
-          const on = filters.state[by];
-          return on === null ? [] : [{ key: `filter-${by}`, label, icon, shortcut, detail: detail ?? undefined, checked: on, onSelect: () => filters.select(by) }];
-        })
-      : []),
-  ];
+  const filterItems = filters
+    ? filterRows.flatMap(([by, label, icon, shortcut, detail]) => {
+        const on = filters.state[by];
+        return on === null ? [] : [{ key: `filter-${by}`, label, icon, shortcut, detail: detail ?? undefined, checked: on, onSelect: () => filters.select(by) }];
+      })
+    : [];
   const sections: MenuSection[] = [
     {
       key: "open",
       items: [
         ...(actions.open ? [{ key: "open", label: strings.openTab, icon: "ArrowUpRight", shortcut: "Enter", onSelect: actions.open }] : []),
+        ...(actions.open && actions.focusHost && canFocusHost(card)
+          ? [{ key: "focus-host", label: strings.focusHost, detail: card.host.label, icon: "LocateFixed", onSelect: actions.focusHost }]
+          : []),
         ...(!card.subagent && actions.rename ? [{ key: "rename", label: strings.renameTitle, icon: "Pencil", shortcut: "R", keepOpen: true, onSelect: actions.rename }] : []),
         ...(!card.subagent && actions.autoTitle ? [{ key: "auto-title", label: actions.autoTitlePending ? strings.autoTitlePending : strings.autoTitle, icon: "Sparkles", shortcut: "T", leading: actions.autoTitleLeading, disabled: actions.autoTitlePending, onSelect: actions.autoTitle }] : []),
         ...(actions.openParent ? [{ key: "open-parent", label: strings.openParent, icon: "CornerLeftUp", shortcut: "O", onSelect: actions.openParent }] : []),
-        ...(actions.revealParent ? [{ key: "reveal-parent", label: strings.revealParentCard, icon: "LocateFixed", shortcut: "L", onSelect: actions.revealParent }] : []),
+        ...(actions.revealParent ? [{ key: "reveal-parent", label: strings.revealParentCard, icon: "LocateFixed", shortcut: "B", onSelect: actions.revealParent }] : []),
       ],
     },
     {
@@ -121,7 +112,7 @@ export function cardMenuSections(card: TaskCard, strings: ReturnType<typeof card
     {
       key: "filter",
       items: filterItems.length
-        ? [{ key: "filter", label: strings.filter, icon: "ListFilter", shortcut: "F", submenu: [{ key: "filter", items: filterItems }] }]
+        ? [{ key: "filter", label: strings.filter, icon: "Filter", shortcut: "F", submenu: [{ key: "filter", items: filterItems }] }]
         : [],
     },
     {
@@ -197,43 +188,52 @@ export function CardContextMenu(props: {
   strings: ReturnType<typeof cardStrings>;
   actions: Omit<CardMenuActions, "copy">;
   theme: PluginTheme;
-  primaryHostId?: string;
-  paseo?: PaseoApi | null;
+  /**
+   * A menu key pressed on the focused card with no menu open: its row runs
+   * as if chosen here, and the menu is drawn only to show a row's submenu
+   * (Filter, Stop with subtasks). A key no row takes closes at once.
+   */
+  shortcut?: string;
   onClose(): void;
 }) {
   const { point } = props;
   const copy = useMenuCopy();
   const [editing, setEditing] = useState(false);
-  const hostRpc = useHostRpc(props.card.hostId);
-  const isRemote = Boolean(props.card.hostId && props.primaryHostId && props.card.hostId !== props.primaryHostId);
-  const canRpc = !isRemote || hostRpc !== null;
-  const effectiveActions = canRpc ? props.actions : { ...props.actions, autoTitle: undefined };
-  const sections = cardMenuSections(props.card, props.strings, {
-    ...effectiveActions,
-    copy,
-    rename: canRpc ? () => setEditing(true) : undefined,
-    iconColor: props.actions.iconColor ?? props.theme.colors.foregroundMuted,
-  });
+  const sections = cardMenuSections(props.card, props.strings, { ...props.actions, copy, rename: () => setEditing(true), iconColor: props.actions.iconColor ?? props.theme.colors.foregroundMuted });
   const scale = useTasksFontScale();
-  const window = useWindowDimensions();
-  const anchorRef = useRef<View>(null);
-  useLayoutEffect(() => Platform.OS === "web" && point && !editing ? openPointLayer(anchorRef.current, point, props.onClose) : undefined, [point?.x, point?.y, editing, props.onClose]);
+  // Read once, on the menu's first render: what the key did is not redone when the card changes.
+  const [shortcut] = useState(() => (props.shortcut ? cardMenuShortcut(sections, props.shortcut) : null));
+  useLayoutEffect(() => {
+    if (!shortcut || shortcut.kind === "submenu") return;
+    if (shortcut.kind === "select") {
+      shortcut.item.onSelect?.();
+      if (shortcut.item.keepOpen) return;
+    }
+    props.onClose();
+    // Once, on mount, as the key was pressed once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  if (shortcut && shortcut.kind === "none") return null;
+  if (shortcut && shortcut.kind === "select" && !editing) return null;
   if (editing) {
-    return <TaskRenameDialog agentId={rawAgentId(props.card)} hostId={props.card.hostId} primaryHostId={props.primaryHostId} paseo={props.paseo} title={props.card.title} strings={props.strings} theme={props.theme} onClose={props.onClose}
+    return <TaskRenameDialog agentId={props.card.id} title={props.card.title} strings={props.strings} theme={props.theme} onClose={props.onClose}
       blockedReason={taskOperationIssue(props.card, "rename") ? taskIssueText(taskOperationIssue(props.card, "rename")!, props.strings === cardStrings("en") ? "en" : "zh") : undefined}
       autoTitleBlockedReason={taskOperationIssue(props.card, "autoTitle") ? taskIssueText(taskOperationIssue(props.card, "autoTitle")!, props.strings === cardStrings("en") ? "en" : "zh") : undefined}
-      canAutoTitle={Boolean(effectiveActions.autoTitle)} autoTitlePending={props.actions.autoTitlePending} />;
+      canAutoTitle={Boolean(props.actions.autoTitle)} autoTitlePending={props.actions.autoTitlePending} />;
   }
-  if (point && Platform.OS !== "web") return <CardMenuPopover point={point} sections={sections} theme={props.theme} closeLabel={toolbarLabel("Close menu", props.strings === cardStrings("en") ? "en" : "zh")} onClose={props.onClose} />;
+  if (point) {
+    return <PointMenu point={point} sections={sections} theme={props.theme} width={CARD_MENU_WIDTH} submenuWidth={SUBMENU_WIDTH} initialKey={shortcut?.kind === "submenu" ? props.shortcut : undefined}
+      closeLabel={toolbarLabel("Close menu", props.strings === cardStrings("en") ? "en" : "zh")} testID="task-card-menu" onClose={props.onClose} />;
+  }
   if (!point) {
     const colors = props.theme.colors;
     return (
       <Modal title={props.card.title} open onOpenChange={(open) => !open && props.onClose()}>
-        <Modal.Content contentContainerStyle={{ padding: 8, gap: 0 }}>
+        <Modal.Content contentContainerStyle={{ paddingVertical: 8, paddingHorizontal: SHEET_SURFACE_INSET, gap: 0 }}>
           <TasksTypography theme={props.theme}>
-            <View testID="task-card-menu">
+            <View {...pluginRoot} testID="task-card-menu">
               {sections.map((section, index) => (
-                <View key={section.key} style={index > 0 ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border, marginTop: 6, paddingTop: 6 } : undefined}>
+                <View key={section.key} style={index > 0 ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border, marginTop: 6, paddingTop: 6, marginHorizontal: -SHEET_SURFACE_INSET, paddingHorizontal: SHEET_SURFACE_INSET } : undefined}>
                   {section.items.flatMap((item) => item.submenu ? item.submenu.flatMap((group) => group.items) : [item]).map((item) => {
                     const color = item.danger ? colors.statusDanger : colors.foreground;
                     return (
@@ -247,7 +247,7 @@ export function CardContextMenu(props: {
                           item.onSelect?.();
                           if (!item.keepOpen) props.onClose();
                         }}
-                        style={{ minHeight: taskControlHeight(44, scale), paddingHorizontal: 12, paddingVertical: 10, flexDirection: "row", alignItems: "center", gap: 8, opacity: item.disabled ? 0.5 : 1 }}
+                        style={{ minHeight: taskControlHeight(44, scale), paddingHorizontal: SHEET_SURFACE_PADDING, paddingVertical: 10, flexDirection: "row", alignItems: "center", gap: 8, opacity: item.disabled ? 0.5 : 1 }}
                       >
                         {(typeof item.leading === "function" ? item.leading(color) : item.leading) ?? (item.icon ? <Icon name={item.icon} size={18} color={item.danger ? colors.statusDanger : colors.foregroundMuted} /> : null)}
                         <View style={{ flex: 1, minWidth: 0 }}>
@@ -267,25 +267,18 @@ export function CardContextMenu(props: {
       </Modal>
     );
   }
-  const height = layoutMenu(sections, scale).height + 2 * StyleSheet.hairlineWidth;
-  const width = Math.min(CARD_MENU_WIDTH * Math.max(1, scale), window.width - MENU_EDGE * 2);
-  const right = point.x + width + MENU_EDGE > window.width && point.x - width >= MENU_EDGE;
-  const up = point.y + height + MENU_EDGE > window.height && point.y - height >= MENU_EDGE;
-  return (
-    <View ref={anchorRef} collapsable={false} testID="task-card-menu-anchor">
-      <CascadeMenu
-        sections={sections}
-        theme={props.theme}
-        width={width}
-        fitContent
-        submenuWidth={SUBMENU_WIDTH}
-        top={up ? -height : 0}
-        align={right ? "right" : "left"}
-        onClose={props.onClose}
-        testID="task-card-menu"
-      />
-    </View>
-  );
+}
+
+/**
+ * What a menu key does on a card's menu, by the menu's own key rule
+ * (`menuKeyReducer`): run a row, open a row's submenu, or nothing.
+ */
+export function cardMenuShortcut(sections: readonly MenuSection[], key: string): { kind: "select"; item: MenuItem } | { kind: "submenu" } | { kind: "none" } {
+  const items = selectableItems(sections);
+  const result = menuKeyReducer(MENU_FOCUS, key, items, null);
+  if (result.effect?.type === "select") return { kind: "select", item: items[result.effect.index]! };
+  if (result.handled && result.focus.open !== null) return { kind: "submenu" };
+  return { kind: "none" };
 }
 
 /** Stop's and Filter's submenus. */

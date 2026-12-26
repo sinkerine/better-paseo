@@ -5,9 +5,31 @@ import { getAgentTimelinePageReader } from "./agent-timeline-page-reader";
 
 export type Entry = Awaited<ReturnType<PaseoAgentTimelineHandle["refetch"]>>["entries"][number];
 
-export function continuesTurn(previous: Entry, next: Entry): boolean {
+const deliveredPrompts = new Set(["heartbeat", "agent_message", "agent_finished", "agent_errored", "agent_needs_permission", "agent_closed"]);
+
+/** The host splits visual turns at prompts, even when steering keeps the same runtime ID. */
+export function hostContinuesTurn(previous: Entry, next: Entry): boolean {
+  const item = next.item as { type: string; name?: string; agentMessage?: { event?: string } };
+  if (item.type === "user_message" || (item.type === "tool_call" && item.agentMessage?.event === "message")) return false;
   if (previous.turnId !== undefined && next.turnId !== undefined) return previous.turnId === next.turnId;
-  return next.item.type !== "user_message";
+  return item.type !== "provider_switch" && !(item.type === "tool_call" && deliveredPrompts.has(item.name ?? ""));
+}
+
+/**
+ * Whether the host hangs its turn footer right under the reply at `index`:
+ * the next item it lays out (`dropped` ones never reach it) opens another turn,
+ * or there is none. The host compares neighbours in its own list, so the items
+ * the plugin drops are skipped, not counted.
+ */
+export function hostFooterUnderReply(entries: readonly Entry[], index: number, dropped?: (entry: Entry) => boolean): boolean {
+  let next = index + 1;
+  while (next < entries.length && dropped?.(entries[next]!)) next++;
+  return next >= entries.length || !hostContinuesTurn(entries[index]!, entries[next]!);
+}
+
+export function continuesTurn(previous: Entry, next: Entry): boolean {
+  if (previous.turnId === undefined && next.turnId !== undefined) return false;
+  return hostContinuesTurn(previous, next);
 }
 
 /**
@@ -63,18 +85,43 @@ export function startsTurn(previous: Entry, next: Entry, marks?: TurnMarks): boo
   return holds(marks.ends, after - 1, before - END_SPLIT_MS);
 }
 
+/** Only the last visual segment of a runtime turn can still be live or own its usage. */
+export function runtimeEnds(entries: readonly Entry[]): Map<string, number> {
+  const ends = new Map<string, number>();
+  entries.forEach(({ turnId }, index) => { if (turnId) ends.set(turnId, index); });
+  return ends;
+}
+
 export interface CompletedTurnFooter {
+  provider?: Entry["provider"];
+  continuesRuntime?: true;
   turnId?: string;
+  /** Provider assistant message ID on the reply entry, used to match session-file model records. */
+  messageId?: string;
   usage?: NonNullable<PaseoAgent["lastUsage"]>;
+  /** Model active for this turn, when known from the turn record, session file, or host `turnMetrics`. */
+  model?: string | null;
+  /** Thinking level active for this turn; null means model default, undefined means unknown. */
+  thinkingOptionId?: string | null;
   at: number;
   text: string;
   completedAt: number;
   startedAt: number | null;
   durationMs: number | null;
+  /**
+   * Nothing the host lays out follows the reply in its turn, by the host's own
+   * turn rule (`hostFooterUnderReply`), so the host's turn footer (Paseo
+   * 0.17.5+) hangs right under it rather than under a later row of the turn.
+   */
+  endsTurn: boolean;
+  /** A second slot for the question. Only the mounted list knows whether it draws. */
+  trailingQuestion?: { callId: string; at: number };
 }
 
 export interface TurnFooterOptions {
   marks?: TurnMarks;
+  /** An item the host never lays out (`hostDropsItem`): it does not end a turn below its reply. */
+  dropped?: (entry: Entry) => boolean;
   /** The entries begin at the agent's first item, so the first turn starts there. */
   fromStart?: boolean;
 }
@@ -90,9 +137,10 @@ export function completedTurnFooters(
   entries: readonly Entry[],
   running: boolean,
   activeTurnId: string | null,
-  { marks, fromStart = false }: TurnFooterOptions = {},
+  { marks, fromStart = false, dropped }: TurnFooterOptions = {},
 ): CompletedTurnFooter[] {
   const result: CompletedTurnFooter[] = [];
+  const ends = runtimeEnds(entries);
   const identities = new Map<number, Map<string, number>>();
   for (const entry of entries) {
     if (entry.item.type !== "assistant_message") continue;
@@ -105,13 +153,27 @@ export function completedTurnFooters(
   const close = (end: number) => {
     const first = entries[start]!;
     const turnId = first.turnId;
-    const active = running && (activeTurnId && turnId ? activeTurnId === turnId : end === entries.length - 1);
+    const continuesRuntime = turnId && ends.get(turnId)! > end;
+    const active = running && !continuesRuntime && (activeTurnId && turnId ? activeTurnId === turnId : end === entries.length - 1);
     if (active) return;
     let reply: Entry | undefined;
+    let replyIndex = -1;
+    let turnMetricModel: string | undefined;
     for (let index = start; index <= end; index++) {
       const entry = entries[index]!;
+      const metrics = (entry as { turnMetrics?: ReadonlyArray<{ label?: unknown; value?: unknown }> }).turnMetrics;
+      if (Array.isArray(metrics)) {
+        for (const metric of metrics) {
+          if (metric?.label === "Model" && typeof metric.value === "string" && metric.value.trim()) {
+            turnMetricModel = metric.value.trim();
+          }
+        }
+      }
       if (entry.item.type === "assistant_message" && entry.item.text.trim() &&
-        !isAssistantPlaceholder(entry.item.text) && !parseSystemEnvelope(entry.item.text)) reply = entry;
+        !isAssistantPlaceholder(entry.item.text) && !parseSystemEnvelope(entry.item.text)) {
+        reply = entry;
+        replyIndex = index;
+      }
     }
     if (!reply || reply.item.type !== "assistant_message") return;
     const at = Date.parse(reply.timestamp);
@@ -128,9 +190,25 @@ export function completedTurnFooters(
       startedAt = recorded ?? (firstAt < completedAt ? firstAt : NaN);
     }
     const duration = completedAt - startedAt;
-    result.push({ ...(turnId ? { turnId } : {}), at, text: reply.item.text, completedAt,
+    const messageId = reply.item.messageId;
+    // Codex may append the answer outside the finished turn with the original call id.
+    const tail = entries[end]!;
+    const question = tail.item;
+    const repeated = end === replyIndex + 1 && question.type === "tool_call" &&
+      question.name === "request_user_input_async" && !dropped?.(tail) &&
+      entries.slice(start, replyIndex).some(({ item }) => item.type === "tool_call" &&
+        item.name === question.name && item.callId === question.callId);
+    result.push({
+      ...(continuesRuntime ? { continuesRuntime: true as const } : {}),
+      ...(repeated ? { trailingQuestion: { callId: question.callId, at: completedAt } } : {}),
+      ...(turnId ? { turnId } : {}),
+      ...(messageId ? { messageId } : {}),
+      ...(turnMetricModel ? { model: turnMetricModel } : {}),
+      provider: reply.provider, at, text: reply.item.text, completedAt,
       startedAt: Number.isFinite(duration) && duration >= 0 ? startedAt : null,
-      durationMs: Number.isFinite(duration) && duration >= 0 ? duration : null });
+      durationMs: Number.isFinite(duration) && duration >= 0 ? duration : null,
+      endsTurn: hostFooterUnderReply(entries, replyIndex, dropped),
+    });
   };
   for (let index = 1; index < entries.length; index++) {
     if (startsTurn(entries[index - 1]!, entries[index]!, marks)) {

@@ -1,3 +1,4 @@
+import { modelCatalogSchema } from "./model-catalog";
 export const TITLE_HELPER_LABEL = "better-paseo.purpose";
 export const TITLE_HELPER_PURPOSE = "title-generation";
 
@@ -31,7 +32,7 @@ export type TitleUpdateState = z.output<typeof titleUpdateStateSchema>;
 
 export const titleUpdateRpc = defineRpc({
   name: "tasks.title-update",
-  input: z.object({ agentId: z.string().min(1), action: z.enum(["start", "status"]), mode: z.enum(["apply", "preview"]).default("apply") }),
+  input: z.object({ agentId: z.string().min(1), action: z.enum(["start", "status"]), mode: z.enum(["apply", "preview"]).default("apply"), language: z.enum(["en", "zh"]).optional() }),
   output: titleUpdateStateSchema,
 });
 
@@ -50,13 +51,5 @@ export const titleLanguageRpc = defineRpc({
 export const titleModelsRpc = defineRpc({
   name: "tasks.title-models",
   input: z.object({ provider: z.string() }),
-  output: z.object({
-    providers: z.array(z.string()),
-    models: z.array(z.object({
-      id: z.string(), label: z.string(),
-      thinkingOptions: z.array(z.object({ id: z.string(), label: z.string() })),
-      defaultThinkingOptionId: z.string().nullable(),
-    })),
-    error: z.string().nullable(),
-  }),
+  output: modelCatalogSchema,
 });

@@ -6,19 +6,20 @@ import "./helpers/quiet-renderer";
 
 vi.mock("react-native", () => import("./helpers/rn-mock"));
 const clipboard = vi.hoisted(() => ({ copyText: vi.fn(async (_text: string) => {}), show: vi.fn(), error: vi.fn() }));
-vi.mock("@getpaseo/plugin/client/react-native", async () => {
+vi.mock("@getpaseo/plugin/client/ui", async () => {
   const rn = await import("./helpers/rn-mock");
   return { Icon: rn.View, ScrollView: rn.ScrollView, TextInput: rn.TextInput,
-    copyText: clipboard.copyText, useToast: () => ({ show: clipboard.show, error: clipboard.error }), useRevealedText: (text: string) => text };
+    copyText: clipboard.copyText, useToast: () => ({ show: clipboard.show, error: clipboard.error }) };
 });
 vi.mock("@getpaseo/plugin/client", () => ({
   useAgent: () => undefined, useWorkspace: () => undefined,
   useRpc: () => () => Promise.resolve(null), usePaseo: () => ({}),
   useSettings: () => ({ status: "loading" }),
 }));
+import { PathContext, PathText } from "../../client/ui/path-text";
 import { buildThemeTokens } from "../../client/components/theme-tokens";
 import { ToolCallout, ToolPreviewContent } from "../../client/components/tool-callouts";
-import { ReasoningCard } from "../../client/components/reasoning-trace";
+import { ReasoningCard, ReasoningSections } from "../../client/components/reasoning-trace";
 import { DisclosureHeader, RowIcon } from "../../client/ui/disclosure-header";
 import { AlwaysWrapPreview, HoverPreviewHeader, PreviewPanelSample } from "../../client/ui/hover-preview";
 import { ToolbarButton } from "../../client/ui/toolbar-button";
@@ -74,12 +75,25 @@ function previewOf(element: React.ReactElement) {
   return text;
 }
 describe("full hover preview content", () => {
+  it("shortens the preview path while the toolbar copies the original", async () => {
+    const path = "/Users/alice/projects/Some Project/file.ts";
+    const data = classifyTool({ name: "Edit", status: "completed", detail: { type: "edit", filePath: path, oldString: "old", newString: "new" } });
+    let view!: ReturnType<typeof TestRenderer.create>;
+    await act(async () => { view = TestRenderer.create(React.createElement(PathContext.Provider,
+      { value: { roots: [], mode: "absolute", home: "/Users/alice" } },
+      React.createElement(ToolPreviewContent, { data, tokens, compact: false, resolvePath: (value) => value }))); });
+    expect(textOf(view.toJSON())).toContain("~/projects/Some Project/file.ts");
+    await press(view, "Copy path");
+    expect(clipboard.copyText).toHaveBeenCalledWith(path);
+    act(() => view.unmount());
+  });
+
   it.each(["md", "markdown", "MD"])("toggles a Write .%s preview with one button and copies the source in both modes", async (extension) => {
     const content = "# Title\n\n**bold**\n\n| A | B |\n| --- | --- |\n| one | two |";
     const data = classifyTool({ name: "Write", status: "completed", detail: {
       type: "write", filePath: `/w/notes.${extension}`, content,
     } });
-    updateEnhancerPreferences({ previewLineNumbers: true, previewStripes: true });
+    updateEnhancerPreferences({ previewLineNumbers: true });
     try {
       await exercisePreview(React.createElement(ToolCallout, { data, tokens }), async (body) => {
         expect(body.root.findByType(MarkdownView).props.text).toBe(content);
@@ -121,11 +135,15 @@ describe("full hover preview content", () => {
         children: React.createElement(ToolPreviewContent, { data, tokens, compact: false, resolvePath: (path) => path }),
       })); });
       const start = () => body.root.findByProps({ testID: "hover-preview-start" });
+      const end = () => body.root.findByProps({ testID: "hover-preview-end" });
       const controls = () => start().findAll((node) => (node.type as unknown) === "Pressable");
-      expect(controls().map((node) => node.props.accessibilityLabel)).toEqual(["Do not wrap lines", "Show raw text"]);
+      const actions = () => end().findAll((node) => (node.type as unknown) === "Pressable");
+      expect(controls().map((node) => node.props.accessibilityLabel)).toEqual(["Do not wrap lines"]);
+      expect(actions()[0]!.props.accessibilityLabel).toBe("Show raw text");
       expect(controls()[0]!.props.disabled).toBe(true);
       await press(body, "Show raw text");
-      expect(controls().map((node) => node.props.accessibilityLabel)).toEqual(["Wrap lines", "Render Markdown"]);
+      expect(controls().map((node) => node.props.accessibilityLabel)).toEqual(["Wrap lines"]);
+      expect(actions()[0]!.props.accessibilityLabel).toBe("Render Markdown");
       expect(controls()[0]!.props.disabled).toBe(false);
       await press(body, "Wrap lines");
       expect(controls()[0]!.props.accessibilityLabel).toBe("Do not wrap lines");
@@ -134,6 +152,7 @@ describe("full hover preview content", () => {
       await press(body, "Show raw text");
       expect(controls()[0]!.props.accessibilityLabel).toBe("Do not wrap lines");
       expect(controls()[0]!.props.disabled).toBe(false);
+
     } finally {
       act(() => body?.unmount());
       delete platform.__rnMockOS;
@@ -414,6 +433,28 @@ describe("full hover preview content", () => {
     act(() => header.unmount());
   });
 
+  it.each([false, true])("folds a measured reasoning paragraph and remembers its toggle (streaming %s)", (streaming) => {
+    const storeKey = `reasoning-fold-${streaming}`;
+    const element = React.createElement(ReasoningSections, {
+      text: "A long plain reasoning paragraph. ".repeat(35), tokens, storeKey, streaming,
+    });
+    let row!: ReturnType<typeof TestRenderer.create>;
+    const mount = () => {
+      act(() => { row = TestRenderer.create(element); });
+      const measure = row.root.findByProps({ testID: `${storeKey}:p:0-measure` });
+      act(() => measure.props.onLayout({ nativeEvent: { layout: { height: 400 } } }));
+    };
+    const button = () => row.root.findByProps({ testID: `${storeKey}:p:0-more` });
+    mount();
+    expect(button().props.accessibilityState.expanded).toBe(streaming);
+    expect(row.root.findAllByProps({ testID: `${storeKey}:p:0-fade` }).length > 0).toBe(!streaming);
+    act(() => button().props.onPress());
+    act(() => row.unmount());
+    mount();
+    expect(button().props.accessibilityState.expanded).toBe(!streaming);
+    act(() => row.unmount());
+  });
+
   it("shows a streaming thought's dot and its latest text in the hover and maximized preview", () => {
     const card = (body: string, streaming: boolean) => React.createElement(ReasoningCard, {
       segmentation: { kind: "prose", body }, streaming, durationMs: null, expanded: false, onToggle() {},
@@ -528,6 +569,12 @@ describe("preview line numbers and shading", () => {
         act(() => gutter().props.onResponderGrant({ nativeEvent: { locationY: line + 1, pageY: 100 } }));
         act(() => { vi.advanceTimersByTime(400); });
         act(() => gutter().props.onResponderMove({ nativeEvent: { pageY: 100 + line } }));
+        const band = body.root.findByProps({ testID: "preview-gutter-selection" });
+        expect(Object.assign({}, ...[band.props.style].flat(Infinity))).toMatchObject({
+          top: line, height: 2 * line, backgroundColor: tokens.textSelection,
+        });
+        const lines = body.root.findByProps({ testID: "preview-line-selection" });
+        expect(Object.assign({}, ...[lines.props.style].flat(Infinity)).backgroundColor).toBe(tokens.textSelection);
         expect(body.root.findAllByProps({ testID: "preview-line-selection-menu" })).toHaveLength(0);
         act(() => gutter().props.onResponderRelease());
         await press(body, "Copy selected lines");
@@ -557,10 +604,10 @@ describe("preview line numbers and shading", () => {
   });
 
   it("numbers a partial read from the line it starts at, in a column beside the text", () => {
-    updateEnhancerPreferences({ previewLineNumbers: true, previewStripes: false });
+    updateEnhancerPreferences({ previewLineNumbers: true });
     const data = classifyTool({ name: "Read", status: "completed", detail: { type: "read", filePath: "/w/a.ts", content: "ten\neleven", offset: 10, limit: 2 } });
     expect(previewLines(React.createElement(ToolCallout, { data, tokens }))).toEqual({
-      placed: true, content: "ten\neleven", numbers: [["10", 0], ["11", line]], stripes: null,
+      placed: true, content: "ten\neleven", numbers: [["10", 0], ["11", line]], stripes: [[line, line]],
     });
   });
 
@@ -582,6 +629,7 @@ describe("preview line numbers and shading", () => {
     act(() => { row = TestRenderer.create(React.createElement(ToolCallout, { data, tokens, expanded: true, onExpandedChange: () => {} })); });
     const block = row.root.findByType(SyntaxHighlightBlock);
     expect(block.props).toMatchObject({ code: " keep\n-old\n+new", language: "diff", showLineNumbers: false });
+    expect(block.findByType(PathText).props.hoverPreview).toBe(false);
     expect(textOf(row.toJSON())).not.toContain("[Edit: diff applied]");
     act(() => row.unmount());
   });
@@ -632,6 +680,7 @@ describe("preview line numbers and shading", () => {
     expect((gutter.children as JsonNode[]).map((node) => styleOf(node).top)).toEqual([0, 2 * line, 3 * line, 4 * line]);
     const stripes = findJson(lines, (node) => node.props.testID === "preview-line-stripes")!;
     expect((stripes.children as JsonNode[]).map((node) => [styleOf(node).top, styleOf(node).height])).toEqual([[2 * line, line], [4 * line, line]]);
+    expect((stripes.children as JsonNode[]).map((node) => styleOf(node).backgroundColor)).toEqual([tokens.row.stripe, tokens.row.stripe]);
     // The layout that follows says the same, and draws nothing again.
     const before = commits;
     act(() => text().props.onTextLayout({ nativeEvent: { lines: ["a long ", "line\n", "b\n", "c\n", "d"] } }));
@@ -660,14 +709,14 @@ describe("preview line numbers and shading", () => {
     act(() => view.unmount());
   });
 
-  it("draws the content as one text, with nothing placed, when both are off", () => {
-    updateEnhancerPreferences({ previewLineNumbers: false, previewStripes: false });
+  it("keeps file and shell output shaded without line numbers", () => {
+    updateEnhancerPreferences({ previewLineNumbers: false });
     const read = classifyTool({ name: "Read", status: "completed", detail: { type: "read", filePath: "/w/a.ts", content: "one\ntwo" } });
     const shell = classifyTool({ name: "Bash", status: "completed", detail: { type: "shell", command: "make", output: "PASS a\nFAIL b\n" } });
     for (const data of [read, shell]) {
       const drawn = previewLines(React.createElement(ToolCallout, { data, tokens }));
-      expect(drawn.placed).toBe(false);
-      expect(drawn.text).toMatch(/one\ntwo|PASS a\nFAIL b/);
+      expect(drawn).toMatchObject({ numbers: null, stripes: [[line, line]] });
+      expect(drawn.placed && drawn.content).toMatch(/one\ntwo|PASS a\nFAIL b/);
     }
   });
 });
@@ -703,8 +752,8 @@ describe("Git diff output rendering", () => {
   beforeEach(() => resetEnhancerPreferences());
   const patch = "diff --cc x.ts\nindex 1,2..3\n--- a/x.ts\n+++ b/x.ts\n@@@ -10,2 -20,2 +30,2 @@@\n  const keep = 1;\n--const old = 2;\n++const next = 3;";
 
-  it("renders combined markers, file line numbers and change fills with stripes disabled", async () => {
-    updateEnhancerPreferences({ previewLineNumbers: true, previewStripes: false });
+  it("renders combined markers, file line numbers and change fills over alternating shading", async () => {
+    updateEnhancerPreferences({ previewLineNumbers: true });
     const data = classifyTool({ name: "Bash", status: "completed", detail: {
       type: "shell", command: "git diff --cc; wc -l x.ts", output: `${patch}\n  99 x.ts`,
     } });

@@ -2,11 +2,22 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createTitleGenerator, registerTitleGeneration } from "../../server/tasks/title-generation";
-import { DEFAULT_TITLE_PROMPT, titleGenerationSettingsSchema, titleModelsRpc } from "../../shared/title-generation";
+import { helperRestrictionsFor, restrictedHelperConfig } from "../../server/helper-restrictions";
+import { DEFAULT_TITLE_PROMPT, titleGenerationSettingsSchema, titleLanguageRpc, titleModelsRpc } from "../../shared/title-generation";
+
+// Codex helpers read the user's Codex config; keep tests off the real one.
+beforeEach(() => { vi.stubEnv("CODEX_HOME", "/nonexistent/better-paseo-test-codex-home"); });
+afterEach(() => { vi.unstubAllEnvs(); });
 
 const directories: string[] = [];
+// The restriction fields every helper config carries; the fixture lists no modes.
+const restricted = (provider: string) => {
+  const restrictions = helperRestrictionsFor(provider, []);
+  if (!restrictions.supported) throw new Error(`${provider} is not restricted`);
+  return restrictedHelperConfig(restrictions);
+};
 afterEach(async () => {
   for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true });
 });
@@ -21,7 +32,7 @@ async function fixture() {
     live.handler = handler;
     return Object.assign(live.unsubscribe, { ready: Promise.resolve() });
   });
-  const create = vi.fn(async () => ({ id: "helper", run, timeline: { subscribe } }));
+  const create = vi.fn(async () => ({ id: "helper", run, timeline: { subscribe }, waitForFinish: run, respondToPermission: vi.fn(async () => {}), refresh: vi.fn(async () => null) }));
   const workspace = vi.fn(async () => ({ agents: { create }, archive }));
   const original = { project: { projectKey: "source-project" } as { projectKey: string } | null, agent: { title: "Original", cwd: directory, workspaceId: "source-ws", archivedAt: null as string | null,
     provider: "codex", model: "gpt-5.5" as string | null, thinkingOptionId: "high" as string | null, effectiveThinkingOptionId: "xhigh" as string | null } };
@@ -45,8 +56,9 @@ async function fixture() {
   ] }));
   const refreshWorkspace = vi.fn(async (): Promise<{ projectId: string; name: string } | null> => ({ projectId: "source-project", name: "Other workspace" }));
   const setTitle = vi.fn(async (_title: string) => ({ title: _title }));
-  const snapshot = vi.fn(async () => ({ entries: [{ provider: "codex", enabled: true, status: "ready" }, { provider: "claude", enabled: true, status: "ready" }] }));
-  const api = { providers: { listModels, snapshot }, agents: { ref: vi.fn(() => ({ refresh, timeline: { refetch: timeline } })) }, workspaces: { create: workspace, ref: () => ({ refresh: refreshWorkspace, setTitle }) } } as unknown as PaseoApi;
+  const snapshot = vi.fn(async (): Promise<{ entries: Array<{ provider: string; enabled: boolean; status: string; modes?: unknown[] }> }> => ({ entries: [{ provider: "codex", enabled: true, status: "ready" }, { provider: "claude", enabled: true, status: "ready" }] }));
+  const listModes = vi.fn(async (_provider: string): Promise<{ error: string | null; modes?: unknown[] }> => ({ error: null, modes: [] }));
+  const api = { providers: { listModels, listModes, snapshot }, agents: { ref: vi.fn(() => ({ refresh, timeline: { refetch: timeline } })) }, workspaces: { create: workspace, ref: () => ({ refresh: refreshWorkspace, setTitle }) } } as unknown as PaseoApi;
   const values = titleGenerationSettingsSchema.parse({ customModel: true, disableThinking: false, provider: "claude", model: "claude-haiku-5-5", prompt: "Use an actionable title" });
   const read = vi.fn(async () => ({ status: "ready" as const, revision: "1", values }));
   const rename = vi.fn(async () => ({ ok: true, error: null as string | null }));
@@ -55,12 +67,19 @@ async function fixture() {
   const delay = vi.fn(async (_ms: number) => {});
   const service = createTitleGenerator({ settings: { read, subscribe: () => () => {} }, rename, directory, canRename, deleteHelper, delay });
   const state = (mode: "apply" | "preview" = "apply") => service.request({ agentId: "source", action: "status", mode }, api);
-  const start = (mode: "apply" | "preview" = "apply") => service.request({ agentId: "source", action: "start", mode }, api);
+  const start = (mode: "apply" | "preview" = "apply", language?: "en" | "zh") => service.request({ agentId: "source", action: "start", mode, language }, api);
   const settle = async (mode: "apply" | "preview" = "apply") => { await expect.poll(() => state(mode).state).not.toBe("running"); return state(mode); };
-  return { api, service, directory, run, archive, create, live, subscribe, workspace, original, refresh, refreshWorkspace, setTitle, timeline, listModels, snapshot, values, read, rename, canRename, deleteHelper, delay, state, start, settle };
+  return { api, service, directory, run, archive, create, live, subscribe, workspace, original, refresh, refreshWorkspace, setTitle, timeline, listModels, listModes, snapshot, values, read, rename, canRename, deleteHelper, delay, state, start, settle };
 }
 
 describe("background title generation", () => {
+  it("creates the helper agent in the background so its completion raises no attention", async () => {
+    const f = await fixture();
+    f.start();
+    expect(await f.settle()).toMatchObject({ state: "done" });
+    expect(f.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ background: true, title: "Title generator" }));
+  });
+
   it("restores the recorded title only while the generated title remains current", async () => {
     const f = await fixture();
     f.start();
@@ -79,24 +98,34 @@ describe("background title generation", () => {
     f.start();
     expect(await f.settle()).toEqual({ state: "done", title: "Updated 中文 title" });
   });
-  it.each([["zh", "Chinese"], ["en", "English"]] as const)("prefers the %s interface language for the default prompt", async (language, name) => {
-    const f = await fixture();
-    f.values.prompt = DEFAULT_TITLE_PROMPT;
-    f.service.setLanguage(language);
-    f.start();
-    expect(await f.settle()).toMatchObject({ state: "done" });
-    expect(f.run.mock.calls[0]![0]).toContain(`Prefer ${name}, the user's interface language.`);
-    expect(f.run.mock.calls[0]![0]).not.toContain("Use the language of the first user message.");
-  });
-
-  it("updates the preferred language and leaves custom language instructions in control", async () => {
+  it("passes custom language instructions unchanged when no request language is provided", async () => {
     const f = await fixture();
     f.values.prompt = "Write the title in Japanese.";
-    f.service.setLanguage("zh");
-    f.service.setLanguage("en");
     f.start("preview");
     expect(await f.settle("preview")).toMatchObject({ state: "done" });
-    expect(f.run.mock.calls[0]![0]).toContain("Prefer English, the user's interface language, unless the following custom instructions specify a language.\n\nWrite the title in Japanese.");
+    expect(f.run.mock.calls[0]![0].split("\n\n")[0]).toBe(f.values.prompt);
+  });
+
+  it.each([["zh", "Chinese"], ["en", "English"]] as const)("prefers the %s request language for the default prompt without leaking to later requests", async (language, name) => {
+    const f = await fixture();
+    f.values.prompt = DEFAULT_TITLE_PROMPT;
+    f.start("apply", language);
+    expect(await f.settle("apply")).toMatchObject({ state: "done" });
+    expect(f.run.mock.calls[0]![0]).toContain(`Prefer ${name}, the user's interface language.`);
+    expect(f.run.mock.calls[0]![0]).not.toContain("Use the language of the first user message.");
+    f.start("preview");
+    expect(await f.settle("preview")).toMatchObject({ state: "done" });
+    expect(f.run.mock.calls[1]![0].split("\n\n")[0]).toBe(DEFAULT_TITLE_PROMPT);
+  });
+
+  it("defers to custom prompt language instructions when a request language is supplied", async () => {
+    const f = await fixture();
+    f.values.prompt = "Write the title in Japanese.";
+    f.start("preview", "zh");
+    expect(await f.settle("preview")).toMatchObject({ state: "done" });
+    expect(f.run.mock.calls[0]![0].split("\n\n").slice(0, 2).join("\n\n")).toBe(
+      "Prefer Chinese, the user's interface language, unless the following custom instructions specify a language.\n\nWrite the title in Japanese.",
+    );
   });
 
   it.each(["apply", "preview"] as const)("rejects a recycled workspace before reading history or creating a helper (%s)", async (mode) => {
@@ -203,7 +232,7 @@ describe("background title generation", () => {
     expect(await f.settle()).toMatchObject({ state: "done" });
     expect(f.listModels).toHaveBeenCalledExactlyOnceWith("claude");
     expect(f.create).toHaveBeenCalledWith(expect.objectContaining({ config: {
-      provider: "claude/claude-haiku-5-5", systemPrompt: expect.any(String), ...(expected ? { thinkingOptionId: expected } : {}),
+      ...restricted("claude"), provider: "claude/claude-haiku-5-5", systemPrompt: expect.any(String), ...(expected ? { thinkingOptionId: expected } : {}),
     } }));
   });
 
@@ -279,14 +308,14 @@ describe("background title generation", () => {
     registerTitleGeneration({ registerSettings: vi.fn(), handle, on: vi.fn() } as unknown as Parameters<typeof registerTitleGeneration>[0], vi.fn(), () => true, vi.fn());
     const models = handle.mock.calls.find(([contract]) => contract.name === titleModelsRpc.name)![1];
     const paseo = { providers: {
-      snapshot: async () => ({ entries: [{ provider: "claude", enabled: true }, { provider: "cursor", enabled: false }] }),
+      snapshot: async () => ({ entries: [{ provider: "claude", enabled: true, label: "Claude" }, { provider: "codex-newapi", enabled: true, label: "Codex (NewAPI)" }, { provider: "omp", enabled: true }, { provider: "cursor", enabled: false, label: "Cursor" }] }),
       listModels: async () => ({ error: null, models: [
         { id: "haiku", label: "Haiku", thinkingOptions: [{ id: "off", label: "Off", description: "No thinking" }], defaultThinkingOptionId: "off" },
         { id: "old", label: "Old" },
         { id: "hidden", label: "Hidden", isSelectable: false },
       ] }),
     } };
-    expect(await models({ provider: "claude" }, { paseo })).toEqual({ providers: ["claude"], models: [
+    expect(await models({ provider: "claude" }, { paseo })).toEqual({ providers: ["claude", "codex-newapi", "omp"], providerLabels: { claude: "Claude", "codex-newapi": "Codex (NewAPI)" }, models: [
       { id: "haiku", label: "Haiku", thinkingOptions: [{ id: "off", label: "Off" }], defaultThinkingOptionId: "off" },
       { id: "old", label: "Old", thinkingOptions: [], defaultThinkingOptionId: null },
     ], error: null });
@@ -308,7 +337,7 @@ describe("background title generation", () => {
     expect(f.start()).toEqual({ state: "running" });
     expect(await f.settle()).toEqual({ state: "done", title: "Updated 中文 title", previousTitle: "Original" });
     expect(f.workspace).toHaveBeenCalledExactlyOnceWith({ source: { kind: "directory", path: f.directory, projectId: "source-project" }, background: true, title: "Title generation" });
-    expect(f.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ config: { provider: "claude/claude-haiku-5-5", systemPrompt: expect.stringContaining("Do not use tools") } }));
+    expect(f.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ config: { ...restricted("claude"), provider: "claude/claude-haiku-5-5", systemPrompt: expect.stringContaining("Do not use tools") } }));
     expect(f.run.mock.calls[0]).toEqual([expect.stringContaining("Use an actionable title"), { timeoutMs: 60_000 }]);
     expect(f.run.mock.calls[0]?.[0]).toContain("Fix the card title");
     expect(f.run.mock.calls[0]?.[0]).not.toContain("PRIVATE_TOOL_OUTPUT");
@@ -580,12 +609,20 @@ describe("background title generation", () => {
     expect(f.rename).not.toHaveBeenCalled();
   });
 
-  it("reports missing project placement without provisioning a helper", async () => {
+  it("generates a title for a projectless task without passing a project ID", async () => {
     const f = await fixture();
     f.original.project = null;
     f.start();
-    expect(await f.settle()).toEqual({ state: "error", error: "The original agent has no project placement." });
-    expect(f.workspace).not.toHaveBeenCalled();
+    expect(await f.settle()).toMatchObject({ state: "done" });
+    expect(f.workspace).toHaveBeenCalledExactlyOnceWith({ source: { kind: "directory", path: f.directory }, background: true, title: "Title generation" });
+    expect(f.rename).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the workspace check when applying a manually generated title", async () => {
+    const f = await fixture();
+    f.refreshWorkspace.mockResolvedValueOnce({ projectId: "source-project", name: "Original" }).mockResolvedValue(null);
+    f.start();
+    expect(await f.settle()).toMatchObject({ state: "error", error: expect.stringContaining("workspace_unavailable") });
     expect(f.rename).not.toHaveBeenCalled();
   });
 
@@ -614,7 +651,7 @@ describe("title when the first message starts", () => {
     f.original.agent.title = "Fix the card title";
     f.timeline.mockResolvedValue({ error: null, hasOlder: false, hasNewer: false, endCursor: null, startCursor: null, entries: entries.map((entry, index) => ({ ...entry, seqStart: index + 1 })) } as never);
     const started = (turnId: string | null = "t1", cwd = "/projects/app") =>
-      f.service.afterTurnStart({ agent: { id: "source", workspaceId: "source-ws", parentAgentId: null, provider: "codex", cwd, title: f.original.agent.title }, turnId }, f.api);
+      f.service.afterTurnStart({ agent: { id: "source", workspaceId: "source-ws", parentAgentId: null, provider: "codex", cwd, title: f.original.agent.title, background: false, metadata: {} }, turnId }, f.api);
     return { ...f, started };
   }
 
@@ -626,13 +663,44 @@ describe("title when the first message starts", () => {
     expect(f.refresh).not.toHaveBeenCalled();
   });
 
-  it("uses the synced interface language for automatic generation", async () => {
-    const f = await first();
+  it("keeps the first message language when legacy clients sync conflicting locales", async () => {
+    const text = "修复 Markdown 链接样式";
+    const f = await first([{ turnId: "t1", item: { type: "user_message", text } }]);
     f.values.prompt = DEFAULT_TITLE_PROMPT;
-    f.service.setLanguage("zh");
+    f.original.agent.title = text;
+    vi.stubEnv("PASEO_HOME", f.directory);
+    const handle = vi.fn();
+    const addHook = vi.fn();
+    registerTitleGeneration({ registerSettings: () => ({ read: f.read }), handle, addHook } as unknown as Parameters<typeof registerTitleGeneration>[0], f.rename, f.canRename, f.deleteHelper);
+    const sync = handle.mock.calls.find(([contract]) => contract.name === titleLanguageRpc.name)![1];
+    expect(sync({ language: "zh" })).toEqual({ ok: true });
+    expect(sync({ language: "en" })).toEqual({ ok: true });
+    const start = addHook.mock.calls.find(([name]) => name === "agent.turn.before")![1];
+    await start({ agent: { ...f.original.agent, id: "source", cwd: "/projects/app" }, turnId: "t1" }, { paseo: f.api });
+    await expect.poll(() => f.rename.mock.calls.length, { timeout: 3000 }).toBe(1);
+    expect(f.run.mock.calls[0]![0]).toBe(`${DEFAULT_TITLE_PROMPT}\n\n${JSON.stringify({ messages: [{ role: "user_message", text }] })}`);
+  });
+
+  it("keeps automatic first-message titles on the first message language even after a manual request specifies a locale", async () => {
+    const text = "Speed up 100x and halve codebase";
+    const f = await first([{ turnId: "t1", item: { type: "user_message", text } }]);
+    f.values.prompt = DEFAULT_TITLE_PROMPT;
+    f.original.agent.title = text;
+    f.service.request({ agentId: "other", action: "start", mode: "preview", language: "zh" }, f.api);
+    await expect.poll(() => f.service.request({ agentId: "other", action: "status", mode: "preview" }, f.api).state).toBe("done");
+    expect(f.run.mock.calls[0]![0]).toContain("Prefer Chinese, the user's interface language.");
     expect(await f.started()).toBe(true);
     expect(await f.settle()).toMatchObject({ state: "done" });
-    expect(f.run.mock.calls[0]![0]).toContain("Prefer Chinese, the user's interface language.");
+    expect(f.run.mock.calls[1]![0]).toBe(`${DEFAULT_TITLE_PROMPT}\n\n${JSON.stringify({ messages: [{ role: "user_message", text }] })}`);
+  });
+
+  it("saves an automatic title if the workspace archives while the helper runs", async () => {
+    const f = await first();
+    f.refreshWorkspace.mockResolvedValueOnce({ projectId: "source-project", name: "Original" }).mockResolvedValue(null);
+    expect(await f.started()).toBe(true);
+    expect(await f.settle()).toMatchObject({ state: "done" });
+    expect(f.rename).toHaveBeenCalledExactlyOnceWith("source", "Updated 中文 title");
+    expect(f.setTitle).not.toHaveBeenCalled();
   });
 
   it("updates the workspace only when its current name matches the original task title", async () => {
@@ -700,6 +768,74 @@ describe("title when the first message starts", () => {
       entries: [{ turnId: "t1", seqStart: 1, item: { type: "user_message", text: FIRST_PROMPT } }] } as never);
     expect(await f.started()).toBe(true);
     expect(await f.settle()).toMatchObject({ state: "done" });
+  });
+
+  it("waits briefly when turn-start fires before the first prompt lands in the timeline", async () => {
+    const f = await first([]);
+    f.timeline
+      .mockResolvedValueOnce({ error: null, hasOlder: false, hasNewer: false, endCursor: null, startCursor: null, entries: [] } as never)
+      .mockResolvedValueOnce({ error: null, hasOlder: false, hasNewer: false, endCursor: null, startCursor: null, entries: [] } as never)
+      .mockResolvedValue({ error: null, hasOlder: false, hasNewer: false, endCursor: null, startCursor: null,
+        entries: [{ turnId: "t1", seqStart: 1, item: { type: "user_message", text: FIRST_PROMPT } }] } as never);
+    expect(await f.started()).toBe(true);
+    expect(await f.settle()).toMatchObject({ state: "done" });
+    expect(f.timeline).toHaveBeenCalledTimes(3);
+    expect(f.delay).toHaveBeenCalledWith(250);
+    expect(f.rename).toHaveBeenCalledExactlyOnceWith("source", "Updated 中文 title");
+  });
+
+  it("re-checks the title after waiting for the first prompt so manual renames win", async () => {
+    const f = await first([]);
+    f.timeline
+      .mockResolvedValueOnce({ error: null, hasOlder: false, hasNewer: false, endCursor: null, startCursor: null, entries: [] } as never)
+      .mockResolvedValue({ error: null, hasOlder: false, hasNewer: false, endCursor: null, startCursor: null,
+        entries: [{ turnId: "t1", seqStart: 1, item: { type: "user_message", text: FIRST_PROMPT } }] } as never);
+    f.delay.mockImplementationOnce(async () => { f.original.agent.title = "Named while waiting"; });
+    expect(await f.started()).toBe(false);
+    expect(f.workspace).not.toHaveBeenCalled();
+    expect(f.rename).not.toHaveBeenCalled();
+  });
+
+  it("does not poll when a first prompt already exists for a different turn", async () => {
+    const f = await first([{ turnId: "t1", item: { type: "user_message", text: FIRST_PROMPT } }]);
+    expect(await f.started("t2")).toBe(false);
+    expect(f.timeline).toHaveBeenCalledTimes(1);
+    expect(f.delay).not.toHaveBeenCalled();
+  });
+
+  it("stops after 20 poll attempts when the first prompt never lands and does not re-poll on later turns", async () => {
+    const f = await first([]);
+    expect(await f.started()).toBe(false);
+    expect(f.delay).toHaveBeenCalledTimes(20);
+    expect(f.timeline).toHaveBeenCalledTimes(21);
+    expect(await f.started("t2")).toBe(false);
+    expect(f.delay).toHaveBeenCalledTimes(20);
+    expect(f.timeline).toHaveBeenCalledTimes(22);
+    expect(f.workspace).not.toHaveBeenCalled();
+  });
+  it("survives transient timeline read errors while polling for the first prompt", async () => {
+    const f = await first([]);
+    f.timeline
+      .mockRejectedValueOnce(new Error("transient read failure"))
+      .mockResolvedValue({ error: null, hasOlder: false, hasNewer: false, endCursor: null, startCursor: null,
+        entries: [{ turnId: "t1", seqStart: 1, item: { type: "user_message", text: FIRST_PROMPT } }] } as never);
+    expect(await f.started()).toBe(true);
+    expect(await f.settle()).toMatchObject({ state: "done" });
+    expect(f.delay).toHaveBeenNthCalledWith(1, 250);
+    expect(f.delay).toHaveBeenNthCalledWith(2, 1000);
+    expect(f.rename).toHaveBeenCalledExactlyOnceWith("source", "Updated 中文 title");
+  });
+
+  it("re-checks afterFirstReply after waiting for the first prompt", async () => {
+    const f = await first([]);
+    f.timeline
+      .mockResolvedValueOnce({ error: null, hasOlder: false, hasNewer: false, endCursor: null, startCursor: null, entries: [] } as never)
+      .mockResolvedValue({ error: null, hasOlder: false, hasNewer: false, endCursor: null, startCursor: null,
+        entries: [{ turnId: "t1", seqStart: 1, item: { type: "user_message", text: FIRST_PROMPT } }] } as never);
+    f.delay.mockImplementationOnce(async () => { f.values.afterFirstReply = false; });
+    expect(await f.started()).toBe(false);
+    expect(f.workspace).not.toHaveBeenCalled();
+    expect(f.rename).not.toHaveBeenCalled();
   });
 
   it("pages forward to the first user message", async () => {
@@ -770,5 +906,60 @@ describe("title when the first message starts", () => {
     registerTitleGeneration({ registerSettings: vi.fn(() => ({ read: async () => ({ status: "ready", revision: "1", values: titleGenerationSettingsSchema.parse({}) }) })), handle: vi.fn(), on } as unknown as Parameters<typeof registerTitleGeneration>[0], vi.fn(), () => true, vi.fn());
     expect(on.mock.calls.map(([name]) => name)).toEqual(["agent.turn_started"]);
     expect(on.mock.calls[0]![1]({ agent: { id: "a", cwd: "/x", provider: "codex" }, turnId: "t1" }, { paseo: {} })).toBeUndefined();
+  });
+});
+
+describe("title helper restrictions", () => {
+  const claudeModes = [
+    { id: "plan", label: "Plan Mode", colorTier: "planning" },
+    { id: "default", label: "Always Ask", colorTier: "safe" },
+    { id: "bypassPermissions", label: "Bypass", colorTier: "dangerous" },
+  ];
+  const helperConfig = (f: Awaited<ReturnType<typeof fixture>>) =>
+    (f.create.mock.calls[0] as unknown as [{ config: Record<string, unknown> }])[0].config;
+
+  it("starts a Claude title helper in plan mode with tools denied and a sandbox", async () => {
+    const f = await fixture();
+    f.snapshot.mockResolvedValue({ entries: [{ provider: "claude", enabled: true, status: "ready", modes: claudeModes }] });
+    f.start();
+    expect(await f.settle()).toMatchObject({ state: "done" });
+    expect(helperConfig(f)).toMatchObject({ modeId: "plan", options: { disallowedTools: expect.arrayContaining(["Bash"]), sandbox: { enabled: true } } });
+    expect(f.listModes).not.toHaveBeenCalled();
+  });
+
+  it("starts a custom Codex title helper in the read-only sandbox", async () => {
+    const f = await fixture();
+    Object.assign(f.values, { provider: "codex", model: "gpt-5.5" });
+    f.listModes.mockResolvedValue({ error: null, modes: [
+      { id: "auto", label: "Default Permissions", colorTier: "moderate" },
+      { id: "auto-review", label: "Auto-review", colorTier: "moderate" },
+      { id: "full-access", label: "Full Access", colorTier: "dangerous" },
+    ] });
+    f.start();
+    expect(await f.settle()).toMatchObject({ state: "done" });
+    expect(helperConfig(f)).toMatchObject({ modeId: "auto", options: { sandbox_mode: "read-only", approval_policy: "never", web_search: "disabled" } });
+    expect(f.listModes).toHaveBeenCalledExactlyOnceWith("codex");
+  });
+
+  it("leaves a title helper that follows the card's agent unrestricted, Pi included", async () => {
+    const f = await fixture();
+    f.values.customModel = false;
+    f.original.agent.provider = "pi";
+    f.snapshot.mockResolvedValue({ entries: [{ provider: "pi", enabled: true, status: "ready", modes: [] }] });
+    f.start();
+    expect(await f.settle()).toMatchObject({ state: "done" });
+    expect(helperConfig(f)).not.toHaveProperty("modeId");
+    expect(helperConfig(f)).not.toHaveProperty("options");
+    expect(f.listModes).not.toHaveBeenCalled();
+  });
+
+  it("refuses a custom Pi model before reading the conversation or creating a helper", async () => {
+    const f = await fixture();
+    Object.assign(f.values, { provider: "pi", model: "pi-model" });
+    f.snapshot.mockResolvedValue({ entries: [{ provider: "pi", enabled: true, status: "ready", modes: [] }] });
+    f.start();
+    expect(await f.settle()).toEqual({ state: "error", error: "Task operation unavailable (provider_unrestricted): pi" });
+    expect(f.timeline).not.toHaveBeenCalled();
+    expect(f.workspace).not.toHaveBeenCalled();
   });
 });

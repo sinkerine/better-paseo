@@ -1,4 +1,9 @@
 import { useEffect, useSyncExternalStore } from "react";
+import type { FileOpenApp } from "../../shared/file-open-apps";
+
+export function fileOpenMark(app: FileOpenApp): string {
+  return app === "system" ? "editor:system-file" : `editor:${app}`;
+}
 
 /**
  * Every brand mark the daemon can serve (server/mark-bitmaps.ts). The ids stay
@@ -33,7 +38,10 @@ export const MARK_IDS: ReadonlySet<string> = new Set([
   "lobe:ollama",
   "provider:paseo",
   "provider:omp",
+  "provider:omp-color",
+  "provider:opencode",
   "provider:pi",
+  "provider:kiro",
   "provider:cursor",
   "brand:git",
   "brand:github",
@@ -136,7 +144,34 @@ export const MARK_IDS: ReadonlySet<string> = new Set([
   "brand:brave",
   "brand:puppeteer",
   "brand:playwright",
+  "brand:pinky-face-large",
   "brand:perplexity",
+  "editor:system-file",
+  "editor:cursor",
+  "editor:vscode",
+  "editor:windsurf",
+  "editor:trae",
+  "editor:kiro",
+  "editor:antigravity",
+  "editor:qoder",
+  "editor:codebuddy",
+  "editor:zed",
+  "editor:sublime",
+  "editor:vim",
+  "editor:nvim",
+  "editor:xcode",
+  "editor:idea",
+  "editor:webstorm",
+  "editor:pycharm",
+  "editor:androidstudio",
+  "service:microsoft",
+  "service:google",
+  "service:tencent",
+  "service:yandex",
+  "service-gray:microsoft",
+  "service-gray:google",
+  "service-gray:tencent",
+  "service-gray:yandex",
   "mark:file",
   "mark:folder",
 ]);
@@ -150,7 +185,9 @@ export const MONO_MARKS: ReadonlySet<string> = new Set([
   "lobe:ollama",
   "provider:paseo",
   "provider:omp",
+  "provider:opencode",
   "provider:pi",
+  "provider:kiro",
   "provider:cursor",
   "brand:git",
   "brand:github",
@@ -253,6 +290,7 @@ export const MONO_MARKS: ReadonlySet<string> = new Set([
   "brand:brave",
   "brand:puppeteer",
   "brand:playwright",
+  "brand:pinky-face-large",
   "brand:perplexity",
   "mark:file",
   "mark:folder",
@@ -274,7 +312,7 @@ function bitmaps(): Record<string, string> {
 }
 
 let loader: MarkLoader | null = null;
-/** Ids the daemon could not answer; they draw as unavailable until a new loader. */
+/** Ids the daemon could not answer; a new mount can request them again. */
 let failed = new Set<string>();
 const inFlight = new Set<string>();
 let queued = new Set<string>();
@@ -332,8 +370,9 @@ function flush() {
     });
 }
 
-function request(id: string) {
-  if (!loader || bitmaps()[id] || failed.has(id) || inFlight.has(id) || queued.has(id)) return;
+export function requestMark(id: string) {
+  if (!loader || bitmaps()[id] || inFlight.has(id) || queued.has(id)) return;
+  failed.delete(id);
   queued.add(id);
   if (flushScheduled) return;
   flushScheduled = true;
@@ -352,7 +391,7 @@ export function readMark(id: string | undefined): string | null | undefined {
   return failed.has(id) ? null : undefined;
 }
 
-function subscribe(listener: () => void) {
+export function subscribeMarks(listener: () => void) {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
@@ -361,12 +400,13 @@ function subscribe(listener: () => void) {
 
 export function useMarkBitmap(id: string | undefined): string | null | undefined {
   const mark = useSyncExternalStore(
-    subscribe,
+    subscribeMarks,
     () => readMark(id),
     () => readMark(id),
   );
   useEffect(() => {
-    if (id && mark === undefined) request(id);
-  }, [id, mark]);
+    // Retry on mount or loader replacement, never in response to a failed request.
+    if (id && MARK_IDS.has(id)) requestMark(id);
+  }, [id, loader]);
   return mark;
 }

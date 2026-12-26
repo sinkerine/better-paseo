@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Tokens } from "../../client/vendor/marked";
 
 vi.mock("react-native", () => import("./helpers/rn-mock"));
-vi.mock("@getpaseo/plugin/client/react-native", () => ({ Icon: () => null }));
+vi.mock("@getpaseo/plugin/client/ui", () => ({ Icon: () => null }));
 vi.mock("@getpaseo/plugin/client", () => ({}));
 
 const { variantMetrics } = await import("../../client/components/markdown/render/styles");
@@ -92,6 +92,15 @@ describe("text width estimate", () => {
     // Less the cell padding on both sides and the divider on its left.
     const content = width - metrics.tableGap - 12 - 1;
     expect(content).toBeGreaterThanOrEqual(Math.ceil((52 / 15) * metrics.cellSize) + 2);
+  });
+
+  it("reserves the icon and gap next to a commit hash", () => {
+    const metrics = variantMetrics("document", 15, false);
+    const width = (label: string) => columnWidths(lexBlock(`| Commit |\n| --- |\n| ${label} |`)[0] as Tokens.Table, metrics)[0]!;
+    vi.stubGlobal("__rnMockOS", "web");
+    const extra = width("[4b4e47e584](https://example.com/commit)") - width("4b4e47e584");
+    vi.unstubAllGlobals();
+    expect(extra).toBeGreaterThanOrEqual(18);
   });
 
   it("gives a Chinese column room for its longest cell", () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { blockKind, hasMath, lexBlock, lexCacheSize } from "../../client/components/markdown/lex";
+import { blockKind, lexBlock, lexCacheSize } from "../../client/components/markdown/lex";
 import {
   codeLanguage,
   decodeEntities,
@@ -14,28 +14,68 @@ describe("isPathLike", () => {
       "client/components/markdown/blocks.ts",
       "client/components/markdown/blocks.ts:42",
       "./scripts/check.mjs",
+      "./scripts/check",
+      "../shared/config",
       "~/notes/todo.md",
+      "~/.config/app/config",
       "/Users/me/project",
       "package.json",
+      ".gitignore",
+      "config/.env",
       "index.ts:12:3",
       "node_modules/",
+      ".worktrees/review-row-gaps",
+      ".github/workflows",
     ]) {
       expect(isPathLike(path), path).toBe(true);
     }
   });
 
-  it("rejects code, commands, URLs and member access", () => {
+  it("accepts paths whose segments are CJK", () => {
+    for (const path of [
+      "output/pdf/第4课冀中的地道战与园地四_词语整理_A4.pdf",
+      "笔记/第4课.pdf",
+      "笔记/第4课.pdf:12",
+      "笔记/草稿/",
+      "笔记/草稿:12:3",
+      "第4课.pdf",
+    ]) {
+      expect(isPathLike(path), path).toBe(true);
+    }
+  });
+
+  it("rejects model ids, repos, branches, domains, code, commands and URLs", () => {
     for (const text of [
+      "google/gemini-4-neon",
+      "codex/gpt-5.4",
+      "openai/gpt-5.4",
+      "origin/main",
+      "docs/guides",
+      "笔记/草稿",
+      "acme/demo-repo",
+      "@acme/plugin",
+      "application/json",
+      "read/write",
+      "example.com/index.ts",
+      "example.com/guides/",
+      "example.com",
       "npm test",
       "item.data",
       "console.log",
       "React.memo",
       "1.2.3",
+      "...",
+      "../",
       "https://a.b/c",
       "a/b",
       "//",
       "x",
       "fn(a/b)",
+      "a/文",
+      "文/字",
+      "笔记/第4课 草稿.pdf",
+      "src/my file.ts",
+      "笔记（草稿）/a.md",
     ]) {
       expect(isPathLike(text), text).toBe(false);
     }
@@ -72,38 +112,6 @@ describe("lexBlock", () => {
     expect(blockKind(lexBlock("$$\nE = mc^2\n$$\n"))).toBe("math");
     expect(blockKind(lexBlock("$$\nE = mc^"))).toBe("math");
     expect(lexBlock("$$\na\n$$")[0]).toMatchObject({ type: "math", text: "a", closed: true });
-  });
-
-  it("keeps inline math intact before Markdown can consume its escapes", () => {
-    const source = String.raw`The usual \(1/\sqrt{\text{head_dim}}\) scale.`;
-    expect(lexBlock(source)[0]).toMatchObject({
-      type: "paragraph",
-      tokens: [
-        { type: "text", text: "The usual " },
-        { type: "inlineMath", raw: String.raw`\(1/\sqrt{\text{head_dim}}\)` },
-        { type: "text", text: " scale." },
-      ],
-    });
-  });
-
-  it.each([
-    [String.raw`Before \(x^2\) after.`, true],
-    ["Before $x^2$ after.", true],
-    [String.raw`**Bold \(x\)**`, true],
-    [String.raw`- Item \(x\)`, true],
-    [String.raw`> Quote \(x\)`, true],
-    ["| Formula |\n| --- |\n| $x$ |", true],
-    ["$$\nx^2\n$$", true],
-    ["\\[\nx^2\n\\]", true],
-    ["$$\nx^2", false],
-    [String.raw`Unclosed \(x`, false],
-    ["It costs $5 and $10.", false],
-    [String.raw`Escaped \\(x\\)`, false],
-    [String.raw`Code ` + "`\\(x\\) $y$`", false],
-    ["```tex\n\\(x\\) $y$\n```", false],
-    ["Plain **prose**", false],
-  ])("detects renderable math without consuming code or currency: %s", (source, expected) => {
-    expect(hasMath(lexBlock(source))).toBe(expected);
   });
 
   it("returns the cached tree for the same source and stays bounded", () => {

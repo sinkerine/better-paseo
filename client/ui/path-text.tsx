@@ -1,16 +1,21 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Platform, Pressable, StyleSheet, Text, View, type LayoutChangeEvent, type TextStyle } from "react-native";
-import { Icon } from "@getpaseo/plugin/client/react-native";
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Platform, Pressable, StyleSheet, Text, View, type GestureResponderEvent, type LayoutChangeEvent, type TextStyle } from "react-native";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { useAgent, useWorkspace } from "@getpaseo/plugin/client";
 import type { ExtendedThemeTokens } from "../components/theme-tokens";
 import { radiusV2, space } from "../components/theme-tokens";
 import { codeSurface } from "../components/host-font-escape";
+import { fileLinkCardData } from "../components/link-card-model";
+import { ensureLinkHoverStyle } from "../components/markdown/render/link-hover";
+import { surfaceProps } from "../components/view-props";
 import { unselectable } from "../components/selection";
 import { ProseSpan } from "./prose-text";
+import { useHomeDirectory } from "../state/home-directory";
 import { useEnhancerPreferences } from "../preferences";
 import {
   formatPath,
   pathRootsFor,
+  shortenHome,
   type PathDisplayMode,
   type PathRoot,
 } from "../paths/format-path";
@@ -24,19 +29,10 @@ import { HoverPreview, HoverPreviewBody, HoverPreviewHeader, RowLongPressContext
 import { ToolbarCopyButton } from "./toolbar-button";
 import { RowBodyPressContext, RowPaletteContext } from "./disclosure-header";
 import { useContainerButton } from "./container-button";
+import { selectionColorProps } from "../components/text-selection";
 
-/** Where paths are made relative to, for one renderer (plan §3.9 item 3). */
-export interface PathContextValue {
-  roots: readonly PathRoot[];
-  cwd?: string;
-  mode: PathDisplayMode;
-  /** Opens an absolute path, line selector included; absent where the renderer has none. */
-  reveal?(absolutePath: string): void;
-}
-
-const NO_ROOTS: PathContextValue = { roots: [], mode: "relative" };
-
-export const PathContext = createContext<PathContextValue>(NO_ROOTS);
+export { PathContext, type PathContextValue } from "./path-context";
+import { PathContext, type PathContextValue } from "./path-context";
 
 /**
  * Builds the context for one agent: its workspace directory, the project root
@@ -46,7 +42,7 @@ export const PathContext = createContext<PathContextValue>(NO_ROOTS);
  */
 export function usePathContextValue(
   agentId: string,
-  reveal?: (absolutePath: string) => void,
+  reveal?: (absolutePath: string, onMissing?: () => void) => void,
 ): PathContextValue {
   const cwd = useAgent(agentId, (agent) => agent.cwd) ?? undefined;
   const workspaceId = useAgent(agentId, (agent) => agent.workspaceId) ?? "";
@@ -57,14 +53,18 @@ export function usePathContextValue(
     (workspace) => workspace.projectDisplayName,
   );
   const mode = useEnhancerPreferences().pathDisplay;
+  const home = useHomeDirectory();
   return useMemo(
     () => ({
+      agentId,
+      workspace: workspaceId && directory ? { id: workspaceId, directory } : undefined,
       roots: pathRootsFor({ directory, projectRootPath, projectDisplayName, cwd }),
       cwd,
+      home,
       mode,
       reveal,
     }),
-    [cwd, directory, projectRootPath, projectDisplayName, mode, reveal],
+    [agentId, cwd, workspaceId, directory, projectRootPath, projectDisplayName, mode, reveal, home],
   );
 }
 
@@ -74,33 +74,56 @@ export function PathProvider({
   children,
 }: {
   agentId: string;
-  reveal?: (absolutePath: string) => void;
+  reveal?: (absolutePath: string, onMissing?: () => void) => void;
   children: ReactNode;
 }) {
   const value = usePathContextValue(agentId, reveal);
   return <PathContext.Provider value={value}>{children}</PathContext.Provider>;
 }
 
+/**
+ * The path context for a timeline row's agent. Another host's paths (the
+ * all-hosts board's task sidebar) stay foreign: reading them through the
+ * local agent would target the wrong machine. A local row uses the host
+ * hooks, keeping any reveal the enclosing panel passed down.
+ */
+export function useAgentPathContext(
+  agentId: string,
+  reveal?: (absolutePath: string, onMissing?: () => void) => void,
+): PathContextValue {
+  const outer = useContext(PathContext);
+  const local = usePathContextValue(agentId, reveal ?? outer.reveal);
+  return useMemo(() => (outer.foreign ? outer : local), [outer, local]);
+}
+
 /** Full path appears after the pointer rests this long (plan §3.9 item 4). */
 const TOOLTIP_DELAY_MS = 400;
 const BUDGET = { desktop: 72, compact: 40 } as const;
+const hoveredPathSurface = surfaceProps(codeSurface, { dataSet: { bcpathhover: "" } } as object);
 
 export interface PathTextProps {
   path: string;
   tokens: ExtendedThemeTokens;
   compact?: boolean;
   /**
-   * Draw the text as written, without making it relative; press and copy
-   * still use the resolved absolute path. For paths inside Markdown prose.
+   * Draw the text as written, without making it relative.
    */
   verbatim?: boolean;
   /**
    * A bare pressable `Text` for use inside a paragraph: press only, no
-   * long-press (the surrounding text is selectable), no hover extras.
+   * long-press (the surrounding text is selectable).
    */
   inline?: boolean;
+  /** Enables the page's file card for an inline path in this pane. */
+  linkCardPane?: string;
   /** Overrides the context's `reveal`. */
-  onReveal?(absolutePath: string): void;
+  onReveal?(absolutePath: string, onMissing?: () => void): void;
+  /**
+   * Runs first on a press, on touch as well; returning true consumes it (a
+   * text file opening in the details panel). Otherwise the press reveals or
+   * copies as usual.
+   */
+  onOpen?(absolutePath: string, onMissing?: () => void): boolean;
   /** Characters before middle truncation; defaults to 40 compact / 72 desktop. */
   budget?: number;
   /**
@@ -115,8 +138,12 @@ export interface PathTextProps {
    * no wrapper view is needed around it.
    */
   grow?: boolean;
+  /** Show the full-path popup on hover. */
+  hoverPreview?: boolean;
   /** Show the hover copy icon. Off when the surrounding row has its own. */
   copyOnHover?: boolean;
+  /** Emphasize the final path segment. */
+  boldName?: boolean;
   /** Text style overrides (size, colour). */
   style?: TextStyle;
 }
@@ -126,12 +153,12 @@ export interface PathTextProps {
  *
  * | | hover device | touch device |
  * |---|---|---|
- * | press | open the file (`useOpenPath`) | copy the absolute path + toast |
+ * | press | reveal in the file manager | copy the displayed text inline, or the absolute path in a row |
  * | long-press | — | copy the absolute path + toast; in a collapsed row, the row's preview |
  * | hover | full path after 400 ms, copy icon | — |
  *
- * Press copies on touch because an older host opens the path on the daemon's
- * machine: from a phone that would show nothing here.
+ * Press copies on touch because `file.reveal` runs on the daemon's machine:
+ * from a phone it would open a window on the desktop and show nothing here.
  */
 export function PathText({
   path,
@@ -139,19 +166,29 @@ export function PathText({
   compact = false,
   verbatim = false,
   inline = false,
+  linkCardPane,
   onReveal,
+  onOpen,
   budget,
+  hoverPreview = true,
   copyOnHover = true,
+  boldName = false,
   style,
   fit = false,
   grow = false,
 }: PathTextProps) {
-  const context = useContext(PathContext);
+  const outerContext = useContext(PathContext);
+  // Another machine's paths: this machine's home does not shorten them.
+  const fallbackHome = useHomeDirectory(!verbatim && outerContext.home === undefined && !outerContext.foreign);
+  const context = useMemo(
+    () => outerContext.home === undefined && fallbackHome !== undefined ? { ...outerContext, home: fallbackHome } : outerContext,
+    [outerContext, fallbackHome],
+  );
   const capabilities = useInputCapabilities(compact);
   const { copied, copy } = useCopy();
   const [tooltip, setTooltip] = useState<TooltipPlacement | null>(null);
   const rowRef = useRef<View>(null);
-  const preview = useHoverPreview(!inline);
+  const preview = useHoverPreview(!inline && hoverPreview);
   // Web binds the path's whole DOM region, its copy icon included: RNW ends a
   // Pressable's hover as the pointer moves onto a nested one, and the icon,
   // pressable only while the path is hovered, went dead under the pointer.
@@ -164,7 +201,8 @@ export function PathText({
   const palette = useContext(RowPaletteContext);
 
   const formatted = useMemo(() => formatPath(path, context), [path, context]);
-  const reveal = onReveal ?? context.reveal;
+  // Another machine's path: nothing reveals it here.
+  const reveal = context.foreign ? undefined : onReveal ?? context.reveal;
   const touchFirst = capabilities.touch && !capabilities.hover;
 
   // `fit`: the slot's width, in whole points; 0 until the first layout.
@@ -184,30 +222,41 @@ export function PathText({
   const strict = measured !== null;
 
   useEffect(() => {
-    if (!hovered || !capabilities.hover || inline || Platform.OS === "web") {
+    if (!hoverPreview || !hovered || !capabilities.hover || inline || Platform.OS === "web") {
       setTooltip(null);
       return;
     }
     const timer = setTimeout(() => setTooltip(placeTooltip(rowRef.current)), TOOLTIP_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [hovered, capabilities.hover, inline]);
+  }, [hoverPreview, hovered, capabilities.hover, inline]);
 
   useEffect(() => {
     if (tooltip !== "below" || Platform.OS !== "web") return;
     return liftStackingRow(rowRef.current as unknown as DomBox | null);
   }, [tooltip]);
 
-  const copyAbsolute = () => void copy(formatted.absolutePath, { feedback: "toast", label: "Copy path" });
-  const onPress = () => {
-    if (touchFirst || !reveal) copyAbsolute();
-    else reveal(formatted.absolutePath + formatted.suffix);
-  };
-
   const shownParts = verbatim
     ? { label: null, text: strict ? fitMiddle(path.trim(), limit) : truncateMiddle(path.trim(), limit) }
     : shownPath(formatted, limit, strict);
   const label = shownParts.label;
   const shown = shownParts.text;
+
+  const copyAbsolute = () => void copy(formatted.absolutePath, { feedback: "toast", label: "Copy path" });
+  const onPress = (event?: GestureResponderEvent) => {
+    const copyInline = inline ? () => void copy(path, { feedback: "toast" }) : undefined;
+    if (onOpen?.(formatted.absolutePath, copyInline)) {
+      event?.stopPropagation();
+      return;
+    }
+    if (!inline && rowBodyPress) return rowBodyPress(event);
+    // Another machine's path copies whole: the text as written may be relative to a directory only that machine has.
+    if (touchFirst && copyInline && !context.foreign) return copyInline();
+    if (touchFirst || !reveal) copyAbsolute();
+    else if (copyInline) reveal(formatted.absolutePath, copyInline);
+    else reveal(formatted.absolutePath);
+  };
+
+  const nameStart = shown.lastIndexOf("/") + 1;
   const textStyle = [
     styles.text,
     { color: palette?.target ?? tokens.foreground, fontFamily: tokens.fontMono },
@@ -215,9 +264,12 @@ export function PathText({
   ];
 
   if (inline) {
+    const cardData = Platform.OS === "web" && linkCardPane && !context.foreign
+      ? fileLinkCardData(formatted.absolutePath, context.home, linkCardPane) : undefined;
+    const inlineSurface = cardData ? surfaceProps(codeSurface, { dataSet: cardData } as object) : codeSurface;
     return (
       <ProseSpan
-        {...(codeSurface as object)}
+        {...(inlineSurface as object)}
         accessibilityRole="link"
         accessibilityLabel={formatted.absolutePath}
         onPress={onPress}
@@ -228,6 +280,8 @@ export function PathText({
     );
   }
 
+  const webHover = Platform.OS === "web" && hovered;
+  if (webHover) ensureLinkHoverStyle(tokens.link);
   const pressable = (
     <>
       <Pressable
@@ -235,8 +289,8 @@ export function PathText({
         // it is a <div> with role="button" (see `useContainerButton`).
         accessibilityRole={button.accessibilityRole}
         accessibilityLabel={formatted.absolutePath}
-        accessibilityHint={touchFirst || !reveal ? "Copies the path" : "Reveals the file"}
-        onPress={rowBodyPress ?? onPress}
+        accessibilityHint={touchFirst || !reveal ? "Copies the path" : "Opens or reveals the path"}
+        onPress={onPress}
         delayLongPress={rowBodyPress ? 500 : undefined}
         onLongPress={rowLongPress ?? (capabilities.touch ? copyAbsolute : undefined)}
         {...(Platform.OS === "web" ? null : hoverProps)}
@@ -244,13 +298,13 @@ export function PathText({
         style={styles.row}
       >
         <Text
-          {...(codeSurface as object)}
+          {...((webHover ? hoveredPathSurface : codeSurface) as object)}
           selectable={false}
           numberOfLines={1}
-          style={[...textStyle, unselectable, hovered && styles.hovered]}
+          style={[...textStyle, unselectable, hovered && !webHover && styles.hovered]}
         >
           {label ? <Text style={{ color: palette?.meta ?? tokens.foregroundMuted }}>{`${label}/`}</Text> : null}
-          {shown}
+          {boldName ? <>{shown.slice(0, nameStart)}<Text style={{ fontWeight: "700" }}>{shown.slice(nameStart)}</Text></> : shown}
         </Text>
         {copyOnHover && capabilities.hover ? (
           // Space is always reserved, so the icon appearing never shifts layout.
@@ -283,7 +337,7 @@ export function PathText({
             selectable={false}
             style={[styles.tooltipText, { color: tokens.foreground, fontFamily: tokens.fontMono }]}
           >
-            {formatted.absolutePath}
+            {shortenHome(formatted.absolutePath, context.home)}
             {formatted.suffix}
           </Text>
         </View>
@@ -295,8 +349,8 @@ export function PathText({
           <ToolbarCopyButton text={formatted.absolutePath} icon="Link" tokens={tokens} label="Copy path" />
         </HoverPreviewHeader>
         <HoverPreviewBody>
-          <Text {...(codeSurface as object)} selectable style={[styles.tooltipText, { color: tokens.foreground, fontFamily: tokens.fontMono }]}>
-            {formatted.absolutePath}{formatted.suffix}
+          <Text {...(codeSurface as object)} selectable {...selectionColorProps()} style={[styles.tooltipText, { color: tokens.foreground, fontFamily: tokens.fontMono }]}>
+            {shortenHome(formatted.absolutePath, context.home)}{formatted.suffix}
           </Text>
         </HoverPreviewBody>
       </HoverPreview> : null}
@@ -349,6 +403,7 @@ const styles = StyleSheet.create({
   },
   hovered: {
     textDecorationLine: "underline",
+    textDecorationStyle: "dashed",
   },
   copyIcon: {
     width: COPY_ICON,

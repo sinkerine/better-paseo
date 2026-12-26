@@ -1,3 +1,4 @@
+import { SHEET_SURFACE_INSET } from "../../ui/tokens/sheet";
 import { Platform, type ScrollViewProps } from "react-native";
 
 /**
@@ -14,6 +15,7 @@ import { Platform, type ScrollViewProps } from "react-native";
 export const DETAIL_SCROLLBAR = {
   inset: { gutter: 6, left: 1, right: 1 },
   column: { gutter: 12, left: 6, right: 2 },
+  visible: { gutter: 6, left: 1, right: 1 },
 } as const;
 
 export type DetailScrollbarKind = keyof typeof DETAIL_SCROLLBAR;
@@ -27,11 +29,11 @@ export const detailGutter = (kind: DetailScrollbarKind): number => (Platform.OS 
  * the same room back as content padding so the card keeps its width. Web keeps
  * the gutter above instead.
  */
-export const OUTSIDE_INDICATOR = 12;
+export const OUTSIDE_INDICATOR = SHEET_SURFACE_INSET;
 
-export function outsideIndicator(active: boolean): { marginRight: number; paddingRight: number } | null {
+export function outsideIndicator(active: boolean, room: number = OUTSIDE_INDICATOR): { marginRight: number; paddingRight: number } | null {
   if (!active || Platform.OS === "web") return null;
-  return { marginRight: -OUTSIDE_INDICATOR, paddingRight: OUTSIDE_INDICATOR };
+  return { marginRight: -room, paddingRight: room };
 }
 
 /**
@@ -40,5 +42,5 @@ export function outsideIndicator(active: boolean): { marginRight: number; paddin
  */
 export function detailScrollProps(kind: DetailScrollbarKind): ScrollViewProps {
   if (Platform.OS === "web") return { showsVerticalScrollIndicator: true, dataSet: { bcdetails: kind } } as ScrollViewProps;
-  return { showsVerticalScrollIndicator: true, scrollIndicatorInsets: kind === "inset" ? { bottom: 8 } : undefined };
+  return { showsVerticalScrollIndicator: true, scrollIndicatorInsets: kind === "inset" || kind === "visible" ? { bottom: 8 } : undefined };
 }

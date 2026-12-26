@@ -1,3 +1,4 @@
+vi.mock("../../client/state/home-directory", () => ({ useHomeDirectory: () => undefined }));
 /**
  * The settings page's preview of the Tasks board: the real cards over the
  * sample agents, sideways-scrolling lanes and phone-only tabs, the
@@ -19,7 +20,7 @@ vi.mock("react-native", async () => {
     AccessibilityInfo: { isReduceMotionEnabled: () => Promise.resolve(false), addEventListener: () => ({ remove() {} }) },
   };
 });
-vi.mock("@getpaseo/plugin/client/react-native", async () => {
+vi.mock("@getpaseo/plugin/client/ui", async () => {
   const react = await import("react");
   return {
     Icon: (props: Record<string, unknown>) => react.createElement("Icon", props),
@@ -127,6 +128,13 @@ describe("Tasks board preview", () => {
     expect(textOf(byTestID(renderer!.root, "pill-todo")[0]!)).toContain("2/5");
     act(() => byTestID(renderer!.root, "pill-todo")[0]!.props.onPress());
     expect(byTestID(renderer!.root, "task-card-todo")).toHaveLength(1);
+    expect(byTestID(renderer!.root, "task-card-subtasks")).toHaveLength(0);
+    act(() => byTestID(renderer!.root, "pill-subtasks")[0]!.props.onPress());
+    expect(byTestID(renderer!.root, "task-card-subtasks")).toHaveLength(1);
+    expect(byTestID(renderer!.root, "task-card-todo")).toHaveLength(0);
+    act(() => byTestID(renderer!.root, "pill-todo")[0]!.props.onPress());
+    expect(byTestID(renderer!.root, "task-card-todo")).toHaveLength(1);
+    expect(byTestID(renderer!.root, "task-card-subtasks")).toHaveLength(0);
     act(() => renderer!.update(React.createElement(FieldPreview, { ...props, values: setCardSetting(props.values, "plan", false) })));
     expect(byTestID(renderer!.root, "pill-todo")).toHaveLength(0);
     expect(byTestID(renderer!.root, "task-card-todo")).toHaveLength(0);

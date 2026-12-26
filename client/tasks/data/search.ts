@@ -1,5 +1,5 @@
-import type { TaskCard } from "../model";
-import { rawAgentId } from "../host-id";
+import { shortenHome } from "../../paths/format-path";
+import { remoteCard, type TaskCard } from "../model";
 
 // Reuse text across queries, but invalidate it when the card's title changes.
 const texts = new WeakMap<TaskCard, { title: string; text: string }>();
@@ -10,12 +10,11 @@ export function taskSearchText(card: TaskCard): string {
   if (known?.title === card.title) return known.text;
   const { location } = card;
   const pr = location.pullRequest;
-  const rawId = rawAgentId(card);
   const text = [
-    card.title, card.hostLabel, location.projectName, location.workspaceTitle, location.workspaceName, location.branch,
+    card.title, location.projectName, location.workspaceTitle, location.workspaceName, location.branch,
     location.folderName, location.folder, location.cwd,
     ...card.labels.map((label) => label.name),
-    card.provider, card.providerLabel, card.model, card.modelLabel, rawId,
+    card.provider, card.providerLabel, card.model, card.modelLabel, card.id,
     pr?.number == null ? null : `#${pr.number}`, pr?.title, pr?.url,
   ].filter(Boolean).join(" ").toLowerCase();
   texts.set(card, { title: card.title, text });
@@ -23,8 +22,9 @@ export function taskSearchText(card: TaskCard): string {
 }
 
 /** `query` is already trimmed and lower-cased, as in `filterLanes`. */
-export function matchesTaskSearch(card: TaskCard, query: string, firstMessage?: string): boolean {
-  const text = taskSearchText(card);
+export function matchesTaskSearch(card: TaskCard, query: string, firstMessage?: string, home?: string): boolean {
+  // Another host's task runs under that machine's home: this one's does not stand for it.
+  const text = `${taskSearchText(card)} ${shortenHome(card.location.cwd, remoteCard(card) ? undefined : home).toLowerCase()}`;
   const message = firstMessage?.toLowerCase() ?? "";
   return query.split(/\s+/).filter(Boolean).every((word) => text.includes(word) || message.includes(word));
 }

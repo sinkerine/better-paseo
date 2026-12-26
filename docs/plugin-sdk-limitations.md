@@ -3,12 +3,10 @@
 First measured against `@getpaseo/plugin` 0.8.0 and the Paseo 0.8.0 desktop build; entries 15–18
 were added on 2026-10-20 while planning a Tasks board. Every entry was re-checked on 2026-10-23
 against `@getpaseo/plugin` 0.12.0 and 0.13.0-beta.1 and Paseo `origin/main`. Each entry names the
-evidence and the workaround this plugin uses; the user-facing summary is the README's
-[What a plugin cannot do](../README.md#what-a-plugin-cannot-do).
+evidence and the workaround this plugin uses; the user-facing summary is
+[What a plugin cannot do](limitations.md).
 
-1. **No file navigation on older hosts.** Paseo versions with `useWorkspaceLayout` open files through
-   `open({ panelId: "paseo/file" })` (`client/ui/use-open-path.ts`). The rest of this entry applies
-   to hosts without it. Timeline renderer props are exactly `{agentId, theme, host, layout,
+1. **No file navigation.** Timeline renderer props are exactly `{agentId, theme, host, layout,
    timestamp, item}`, with no `navigation`. Navigation exists only on screens and panels:
    `navigation.openAgent`, `navigation.openWorkspace` and `navigation.openBrowser` (Electron only);
    the client context adds `openScreen`, `openSettings` and `openPanel`, and `openExternalUrl` opens
@@ -22,8 +20,7 @@ evidence and the workaround this plugin uses; the user-facing summary is the REA
 2. **Transformers see a stripped item.** The app maps its stream item to the plugin item before any
    transformer runs, and a user message keeps only `text`, `messageId`, and `clientMessageId`. Pasted
    images never reach plugin code, and the daemon timeline row stores the same item, so a server RPC
-   cannot recover them either. Workaround: **Enhanced prompt bubble** is off by default, so the host
-   keeps the prompt and its pasted images. Turning the setting on replaces that bubble.
+   cannot recover them either. Better Paseo leaves prompts to the host to preserve images and rewind.
 3. **Interception is all or nothing.** A transformer replaces the host item completely. There is no
    way to decorate an item or keep host affordances that the plugin does not reimplement. Returning
    `undefined` is the only opt-out.

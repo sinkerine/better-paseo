@@ -6,9 +6,9 @@ import type { TaskTokens } from "./tokens";
 export const CARD_BUTTON_HEIGHT = 28;
 export const COMPACT_CARD_BUTTON_HEIGHT = 32;
 
-/** Desktop cards grow to 30; native tablet cards keep their existing size. */
+/** Web desktop cards use 26; native tablet cards keep their existing size. */
 export function cardButtonHeight(): number {
-  return Platform.OS === "web" ? 30 : CARD_BUTTON_HEIGHT;
+  return Platform.OS === "web" ? 26 : CARD_BUTTON_HEIGHT;
 }
 
 export const webTransition = (Platform.OS === "web"
@@ -17,18 +17,32 @@ export const webTransition = (Platform.OS === "web"
 
 /**
  * A permission button's look, wherever it is drawn: "Answer" in the
- * needs-input amber, Allow in the accent, and Deny, which pairs with Allow, in
+ * needs-input amber, View questions and Allow in the accent, and Deny in
  * the Stop button's danger; any other answer plain.
  */
 export function requestLook(button: PermissionButton): CardButtonLook {
   if (button.kind === "open") return "answer";
-  if (button.kind === "question") return "plain";
+  if (button.kind === "question") return "primary";
   if (button.variant === "primary") return "primary";
   if (button.variant === "danger" || button.action.behavior === "deny") return "danger";
   return "plain";
 }
 
-export type CardButtonLook = "primary" | "plain" | "danger" | "answer" | "archive" | "read" | "unread";
+/**
+ * Whether a request's answer must keep its words when its row runs out of
+ * room: a question's written option, or one of several answers drawn with the
+ * same Check or X (a plan's Implement and "Implement with Bypass"), which its
+ * icon alone could not tell apart: those never fold or cut their words, and
+ * their row stacks when they do not fit side by side (`ActionRow`'s `stack`).
+ * The others fold to their icon first.
+ */
+export function keepsAnswerLabel(button: PermissionButton, buttons: readonly PermissionButton[]): boolean {
+  if (button.answers) return true;
+  if (button.kind !== "respond") return false;
+  return buttons.filter((other) => other.kind === "respond" && !other.answers && other.action.behavior === button.action.behavior).length > 1;
+}
+
+export type CardButtonLook = "primary" | "plain" | "neutral" | "danger" | "answer" | "archive" | "read" | "unread";
 
 /**
  * Every Tasks action button's colours, on the card, in the details sidebar
@@ -44,6 +58,8 @@ export type CardButtonLook = "primary" | "plain" | "danger" | "answer" | "archiv
 export function buttonHue(tokens: TaskTokens, look: CardButtonLook): { color: string; border: string; hover: string } {
   const card = tokens.card;
   switch (look) {
+    case "neutral":
+      return { color: tokens.foreground, border: tokens.borderStrong, hover: card.controlHover };
     case "primary":
       return { color: card.primaryText, border: card.primaryBorder, hover: card.primaryHover };
     case "danger":

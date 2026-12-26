@@ -1,13 +1,14 @@
 import React, { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon } from "@getpaseo/plugin/client/react-native";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { TaskText as Text, HOST_FONT as F, HOST_LINE, useTasksFontScale, taskControlHeight } from "../typography";
 import type { TasksLanguage } from "../i18n";
 import type { TaskChild } from "../model";
-import { subagentFacts, subagentTypeIcon } from "../subagent-type";
+import { subagentFacts, subagentModel, subagentTypeIcon } from "../subagent-type";
 import { useHover } from "../../ui/use-hover";
 import { mix, withAlpha } from "../../components/theme-tokens";
+import { fadeGradientStyle } from "../../ui/fade-gradient";
 import { useTitleUndoState, useTitleUpdateState, type TitleUpdateControl } from "../actions/title-update";
 import { useRevealedTitle } from "./title-reveal";
 import { TitleLoading } from "./title-loading";
@@ -24,6 +25,7 @@ import { modeIcon, THINKING_ICON } from "./mode-icons";
 import { cardStrings } from "./strings";
 import type { TaskTokens } from "./tokens";
 import { bindContextMenu } from "../../web";
+import { hoverFill } from "../hover-fill";
 
 /** One design for expanded board cards, the details sidebar and the mobile sheet. */
 export interface SubtaskRowProps extends TimeSource {
@@ -33,6 +35,7 @@ export interface SubtaskRowProps extends TimeSource {
   language: TasksLanguage;
   /** Touch targets grow; structure, typography and metadata stay the same. */
   touch: boolean;
+  minHeight?: number;
   backdrop: string;
   muted?: boolean;
   animated?: boolean;
@@ -49,6 +52,18 @@ export interface SubtaskRowProps extends TimeSource {
   onOpen?(): void;
   onContextMenu?(point: { x: number; y: number }): void;
   titleUpdates?: TitleUpdateControl;
+  unifiedUndo?: boolean;
+}
+
+const META_GAP = 2;
+const rowPadding = (touch: boolean) => touch ? 10 : 7;
+const rowTarget = (touch: boolean, scale: number) => taskControlHeight(touch ? 44 : 32, scale);
+
+// Reserve both lines even for sparse rows so the viewport holds the same count at any scroll offset.
+export function scrollingSubtaskHeight(touch: boolean, scale: number, fontScale: number): number {
+  const line = Math.round(HOST_LINE.smRead * scale);
+  const twoLines = 2 * Math.ceil(line * Math.max(1, fontScale)) + META_GAP;
+  return Math.max(rowTarget(touch, scale), twoLines + 2 * rowPadding(touch));
 }
 
 export function SubtaskRow(props: SubtaskRowProps) {
@@ -58,13 +73,16 @@ export function SubtaskRow(props: SubtaskRowProps) {
   useLayoutEffect(() => props.onContextMenu ? bindContextMenu(rowRef.current, props.onContextMenu) : undefined, [props.onContextMenu]);
   const { hovered, hoverProps } = useHover(rowRef);
   const web = Platform.OS === "web";
-  const showOpen = !!props.onOpen && (touch || !web || hovered || child.kind === "provider");
+  const reserveOpen = !!props.onOpen && (touch || !web || child.kind === "provider");
+  const showOpen = !!props.onOpen && (reserveOpen || hovered);
   const prefix = props.testIDPrefix ?? "subtask";
-  const fill = hovered && props.onPress ? tokens.card.controlHover : props.backdrop;
+  const [pressed, setPressed] = useState(false);
+  const fill = hoverFill(props.backdrop, tokens.foreground, hovered && !!props.onPress, pressed && !!props.onPress);
   const line = Math.round(HOST_LINE.smRead * scale);
   const target = touch ? 32 : 22;
-  const titleUpdate = useTitleUpdateState(props.titleUpdates, child.id);
-  const undoVisible = useTitleUndoState(props.titleUpdates, child.id)?.ready === true;
+  const subtaskTitleUpdates = child.kind === "provider" ? undefined : props.titleUpdates;
+  const titleUpdate = useTitleUpdateState(subtaskTitleUpdates, child.id);
+  const undoVisible = useTitleUndoState(subtaskTitleUpdates, child.id)?.ready === true;
   const [undoSlot, setUndoSlot] = useState(undoVisible);
   useEffect(() => {
     if (undoVisible) {
@@ -79,8 +97,8 @@ export function SubtaskRow(props: SubtaskRowProps) {
   const shownTitle = useRevealedTitle(streamedTitle || (titleUpdate.state === "done" ? titleUpdate.title : child.title), Boolean(streamedTitle) || titleUpdate.state === "done", props.animated !== false);
   const updatingTitle = titleUpdate.state === "running" || titleUpdate.state === "done" && shownTitle !== titleUpdate.title;
   useEffect(() => {
-    if (titleUpdate.state === "done" && shownTitle === titleUpdate.title) props.titleUpdates?.showUndo(child.id);
-  }, [titleUpdate, shownTitle, child.id, props.titleUpdates]);
+    if (titleUpdate.state === "done" && shownTitle === titleUpdate.title) subtaskTitleUpdates?.showUndo(child.id);
+  }, [titleUpdate, shownTitle, child.id, subtaskTitleUpdates]);
   const { prefix: tag, rest } = titlePrefix(shownTitle);
   return (
     <Pressable
@@ -90,14 +108,16 @@ export function SubtaskRow(props: SubtaskRowProps) {
       {...tipProps(props.onPress ? props.pressTip : undefined)}
       disabled={!props.onPress && !props.onOpen}
       onPress={props.onPress}
+      onPressIn={() => setPressed(true)}
+      onPressOut={() => setPressed(false)}
       onLongPress={props.onLongPress}
       delayLongPress={450}
       ref={rowRef}
       {...(web ? null : hoverProps)}
       testID={`${prefix}-${child.id}`}
       style={{
-        minHeight: taskControlHeight(touch ? 44 : 32, scale),
-        paddingVertical: touch ? 10 : 7,
+        minHeight: props.minHeight ?? rowTarget(touch, scale),
+        paddingVertical: rowPadding(touch),
         marginHorizontal: -6,
         paddingHorizontal: 6,
         borderRadius: 6,
@@ -110,8 +130,8 @@ export function SubtaskRow(props: SubtaskRowProps) {
       <View style={{ width: 18, height: line, flexShrink: 0, alignItems: "center", justifyContent: "center" }} testID={`${prefix}-status-${child.id}`} {...hintProps(props.statusHint)}>
         <ChildMark child={child} tokens={tokens} theme={props.theme} backdrop={fill} animated={props.animated} />
       </View>
-      <View style={{ flex: 1, minWidth: 0, gap: 2 }} testID={`${prefix}-content-${child.id}`}>
-        <View testID={`${prefix}-title-row-${child.id}`} style={{ flexDirection: "row", alignItems: "center", gap: child.kind === "provider" ? 6 : 0, marginRight: props.onOpen ? target + 8 : undefined }}>
+      <View style={{ flex: 1, minWidth: 0, gap: META_GAP }} testID={`${prefix}-content-${child.id}`}>
+        <View testID={`${prefix}-title-row-${child.id}`} style={{ flexDirection: "row", alignItems: "center", gap: child.kind === "provider" ? 6 : 0, marginRight: reserveOpen ? target + 8 : undefined }}>
         {child.kind === "provider" ? <SubagentLabel language={props.language} tokens={tokens} testID={`${prefix}-session-label-${child.id}`} /> : null}
         {updatingTitle ? <View style={{ flex: 1, minWidth: 0 }} testID={`${prefix}-title-${child.id}`}><TitleLoading title={shownTitle} titleLines={1} mutedColor={tokens.foregroundMuted} highlightColor={tokens.isDark ? tokens.foreground : mix(fill, tokens.foregroundMuted, 0.45)} animated={props.animated} accessibilityLabel={cardStrings(props.language).autoTitlePending} style={{ fontSize: F.sm, lineHeight: HOST_LINE.smRead }} /></View> : <Text numberOfLines={1} ellipsizeMode="tail" style={{ flex: 1, minWidth: 0, fontSize: F.sm, lineHeight: HOST_LINE.smRead, color: props.muted ? tokens.foregroundMuted : tokens.foreground }} testID={`${prefix}-title-${child.id}`}>
           {tag ? <Text style={{ color: tokens.foregroundMuted, fontVariant: ["tabular-nums"] }}>{`${tag} `}</Text> : null}
@@ -119,6 +139,24 @@ export function SubtaskRow(props: SubtaskRowProps) {
         </Text>}
         </View>
         <SubtaskMetadata child={child} tokens={tokens} language={props.language} now={props.now} clock={props.clock} testIDPrefix={prefix} />
+        {!reserveOpen && props.onOpen && showOpen && !(undoVisible || undoSlot) ? (
+          <View
+            pointerEvents="none"
+            aria-hidden
+            accessibilityElementsHidden
+            importantForAccessibility="no-hide-descendants"
+            testID={`${prefix}-open-fade-${child.id}`}
+            style={{ position: "absolute", top: 0, right: 0, width: target + 16, height: line, flexDirection: "row" }}
+          >
+            <View style={[{ width: 16 }, fadeGradientStyle(fill, "to right")]} />
+            <View style={{ width: target, backgroundColor: fill }} />
+          </View>
+        ) : null}
+        {(undoVisible || undoSlot) ? (
+          <View pointerEvents="box-none" style={{ position: "absolute", right: props.onOpen ? target + 4 : 0, top: (line - taskControlHeight(touch ? 44 : 30, scale)) / 2 }}>
+            <TitleUndo agentId={child.id} control={subtaskTitleUpdates} tokens={tokens} language={props.language} touch={touch} fadeColor={fill} fadeHeight={line} fadeExtendRight={!reserveOpen && props.onOpen ? target + 4 : 0} unifiedHover={props.unifiedUndo} />
+          </View>
+        ) : null}
         {props.onOpen ? (
           <Pressable
             accessibilityRole="button"
@@ -144,11 +182,6 @@ export function SubtaskRow(props: SubtaskRowProps) {
             <Icon name={child.kind === "provider" ? "CornerLeftUp" : "ArrowUpRight"} size={touch ? 16 : 14} color={tokens.foregroundMuted} />
           </Pressable>
         ) : null}
-        {(undoVisible || undoSlot) ? (
-          <View pointerEvents="box-none" style={{ position: "absolute", right: props.onOpen ? target + 4 : 0, top: (line - taskControlHeight(touch ? 44 : 30, scale)) / 2 }}>
-            <TitleUndo agentId={child.id} control={props.titleUpdates} tokens={tokens} language={props.language} touch={touch} fadeColor={fill} fadeHeight={line} />
-          </View>
-        ) : null}
       </View>
     </Pressable>
   );
@@ -169,10 +202,13 @@ export function SubtaskMetadata(props: TimeSource & { child: TaskChild; tokens: 
   const timed = child.lane && child.timing ? { lane: child.lane, timing: child.timing, waitingOnSubtasks: child.waitingOnSubtasks } : null;
   const start = useTime(props, (now) => !hideRunTime && timed ? cardStart(timed, now) ?? "" : "");
   const timer = useTime(props, (now) => !hideRunTime && timed ? cardTimer(timed, now, language, true)?.text ?? "" : "");
+  const subagent = child.kind === "provider" ? subagentModel(child.subtitle, child.subagentType) : null;
+  const modelLabel = child.modelLabel ?? subagent?.model;
+  const thinkingLabel = child.thinkingLabel ?? subagent?.thinking;
   // Timer ticks update the existing probe; remounting it would flash full labels every second.
-  const measureKey = JSON.stringify([scale, language, child.kind, child.subtitle, child.subagentType, child.modelLabel, child.thinkingLabel, child.modeLabel, status, ratio !== null, !!start, !!timer]);
+  const measureKey = JSON.stringify([scale, language, child.kind, child.subtitle, child.subagentType, modelLabel, thinkingLabel, child.modeLabel, status, ratio !== null, !!start, !!timer]);
   const canFoldMode = !!child.modeLabel;
-  const needsMeasurement = canFoldMode || !!child.thinkingLabel;
+  const needsMeasurement = canFoldMode || !!thinkingLabel;
   const overflowing = width !== null && width > 0 && measured?.key === measureKey && measured.width > width;
   const compactLabels = narrow || overflowing;
   const iconSize = 12;
@@ -198,14 +234,14 @@ export function SubtaskMetadata(props: TimeSource & { child: TaskChild; tokens: 
   };
   const parts: ReactNode[] = [];
   // The provider and status are already combined in the row's ChildMark.
-  if (child.kind === "provider") {
+  if (child.kind === "provider" && !modelLabel && !thinkingLabel) {
     const facts = subagentFacts(child.subtitle, child.subagentType);
     parts.push(part("facts", facts.text ?? "", icon(subagentTypeIcon(child.subagentType))));
   }
-  if (child.modelLabel) parts.push(part("model", child.modelLabel));
-  if (child.thinkingLabel) {
-    const label = overflowing ? formatThinkingLevel(child.thinkingLabel) : child.thinkingLabel;
-    parts.push(part("thinking", label, icon(THINKING_ICON), muted, true, child.thinkingLabel));
+  if (modelLabel) parts.push(part("model", modelLabel));
+  if (thinkingLabel) {
+    const label = overflowing ? formatThinkingLevel(thinkingLabel) : thinkingLabel;
+    parts.push(part("thinking", label, icon(THINKING_ICON), muted, true, thinkingLabel));
   }
   if (child.modeLabel) {
     const mode = modeIcon(child.provider ?? "", child.modeLabel);

@@ -1,5 +1,5 @@
 import React from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, onTestFinished, beforeEach, describe, expect, it, vi } from "vitest";
 import TestRenderer, { act, type ReactTestInstance } from "react-test-renderer";
 import "./helpers/quiet-renderer";
 import { createFakePaseo, makeAgent, makePlacement, makeWorkspace } from "./helpers/fake-paseo";
@@ -12,46 +12,54 @@ vi.mock("react-native", async () => {
   const AppState = { currentState: "active", addEventListener: () => ({ remove() {} }) };
   return { ...rn, AppState, default: { ...rn.default, AppState } };
 });
-vi.mock("@getpaseo/plugin/client/react-native", async () => {
-  const rn = await import("./helpers/rn-mock");
-  const React = await import("react");
-  type Props = Record<string, unknown> & { children?: React.ReactNode };
-  function FlatList(props: Props) {
-    const data = (props.data as unknown[]) ?? [];
-    const render = props.renderItem as (info: { item: unknown; index: number }) => React.ReactNode;
-    return React.createElement("FlatList", null, data.map((item, index) => React.createElement(React.Fragment, { key: index }, render({ item, index }))));
-  }
-  function Modal(props: Props) {
-    return props.open ? React.createElement("Modal", null, props.children) : null;
-  }
-  Modal.Content = (props: Props) => React.createElement("ModalContent", null, props.children);
-  return {
-    Icon: (props: Props) => React.createElement("Icon", { name: props.name }),
-    FlatList,
-    Modal,
-    ScrollView: rn.ScrollView,
-    TextInput: rn.TextInput,
-    useToast: () => ({ show() {}, error() {} }),
-  };
+vi.mock("@getpaseo/plugin/client/ui", async () => {
+  // The plugin imports all of these from `client/ui` now; where both mocks name a key, the UI one wins.
+  const fromReactNative = await (async () => {
+    const rn = await import("./helpers/rn-mock");
+    const React = await import("react");
+    type Props = Record<string, unknown> & { children?: React.ReactNode };
+    function FlatList(props: Props) {
+      const data = (props.data as unknown[]) ?? [];
+      const render = props.renderItem as (info: { item: unknown; index: number }) => React.ReactNode;
+      return React.createElement("FlatList", null, data.map((item, index) => React.createElement(React.Fragment, { key: index }, render({ item, index }))));
+    }
+    function Modal(props: Props) {
+      return props.open ? React.createElement("Modal", null, props.children) : null;
+    }
+    Modal.Content = (props: Props) => React.createElement("ModalContent", null, props.children);
+    return {
+      Icon: (props: Props) => React.createElement("Icon", { name: props.name }),
+      FlatList,
+      Modal,
+      ScrollView: rn.ScrollView,
+      TextInput: rn.TextInput,
+      useToast: () => ({ show() {}, error() {} }),
+    };
+  })();
+  const fromUi = await (async () => {
+    const React = await import("react");
+    return {
+      SidebarRow: (props: Record<string, unknown> & { trailing?: React.ReactNode }) =>
+        React.createElement("SidebarRow", { label: props.label }, props.trailing),
+    };
+  })();
+  return { ...fromReactNative, ...fromUi };
 });
 const host = vi.hoisted(() => ({
   settings: null as Record<string, unknown> | null,
   paseo: null as unknown,
   /** Renders that read the settings through the host's hook (each mounted reader is one live read). */
   settingsHooks: 0,
+  /** The device settings record (`tasks-device`). */
+  device: { values: {} as Record<string, unknown>, revision: "missing" },
 }));
 vi.mock("@getpaseo/plugin/client", () => ({
   usePaseo: () => host.paseo,
   useRpc: (contract: { name: string }) => (input: { agentIds?: string[] }) => Promise.resolve(contract.name === "tasks.availability" ? { entries: input.agentIds!.map((agentId) => ({ agentId, availability: { issue: null, blocked: {} } })) } : { stop: false }),
-  useSettings: () => (host.settingsHooks++, host.settings ? { status: "ready", values: host.settings, revision: "1", saving: false, saveError: null } : { status: "loading" }),
+  useSettings: (definition: { id: string }) => definition.id === "tasks-device"
+    ? { status: "ready", values: host.device.values, revision: host.device.revision, saving: false, saveError: null, save: async (values: Record<string, unknown>) => { host.device = { values, revision: JSON.stringify(values) }; return true; }, reload: async () => {} }
+    : (host.settingsHooks++, host.settings ? { status: "ready", values: host.settings, revision: "1", saving: false, saveError: null } : { status: "loading" }),
 }));
-vi.mock("@getpaseo/plugin/client/ui", async () => {
-  const React = await import("react");
-  return {
-    SidebarRow: (props: Record<string, unknown> & { trailing?: React.ReactNode }) =>
-      React.createElement("SidebarRow", { label: props.label }, props.trailing),
-  };
-});
 
 import { TasksBoardScreen } from "../../client/tasks/board/board-screen";
 import { TasksSidebarEntry } from "../../client/tasks/board/sidebar-entry";
@@ -83,7 +91,7 @@ const theme = {
     statusSuccess: "#198754", statusWarning: "#a36a00", statusDanger: "#d92d20",
   },
 } as never;
-const hostProps = { theme, host: { id: "host-1", label: "Local" }, layout: { compact: false, platform: "web" as const } };
+const hostProps = { theme, openScreen: vi.fn(), host: { id: "host-1", label: "Local" }, layout: { compact: false, platform: "web" as const } };
 
 let fake: ReturnType<typeof createFakePaseo>;
 let renderer: ReturnType<typeof TestRenderer.create> | undefined;
@@ -171,6 +179,20 @@ describe("Tasks sidebar entry, opt-in", () => {
     expect(fake.openSubscriptions()).toBe(0);
   });
 
+  it("reports the device settings from a row without counts, so the web shortcut loads at startup", async () => {
+    const holder = globalThis as Record<string, unknown>;
+    delete holder.__betterPaseoDeviceTasksStorageForTests;
+    holder.__rnMockOS = "web";
+    holder.localStorage = { getItem: () => null, setItem() {} };
+    onTestFinished(() => { delete holder.__rnMockOS; delete holder.localStorage; });
+    const { deviceTasksStore } = await import("../../client/tasks/device-preferences");
+    const { deviceBoardPreferences } = await import("../../client/tasks/device-store");
+    deviceTasksStore().load(deviceBoardPreferences(DEFAULT_TASKS_SETTINGS.board));
+    host.settings = { ...DEFAULT_TASKS_SETTINGS, enabled: true, sidebar: { count: "none" } };
+    await mount(sidebar());
+    await act(async () => { await vi.waitFor(() => expect(deviceTasksStore().snapshot()).toMatchObject({ ready: true, error: null }), 5_000); });
+  });
+
   it("releases its subscriptions when the board is turned off", async () => {
     host.settings = { ...DEFAULT_TASKS_SETTINGS, enabled: true };
     await mount(sidebar());
@@ -180,6 +202,48 @@ describe("Tasks sidebar entry, opt-in", () => {
     expect(renderer!.toJSON()).toBeNull();
     expect(fake.openSubscriptions()).toBe(0);
     expect(tasksEnabled()).toBe(false);
+  });
+
+  it("defaults sidebar counts to hidden on compact native layouts and keeps them active on web and tablets (#94)", async () => {
+    const holder = globalThis as Record<string, unknown>;
+    let stored: string | null = null;
+    holder.__betterPaseoDeviceTasksStorageForTests = {
+      read: () => stored,
+      write: (next: string) => { stored = next; },
+    };
+    onTestFinished(() => { delete holder.__betterPaseoDeviceTasksStorageForTests; });
+    host.settings = { ...DEFAULT_TASKS_SETTINGS, enabled: true, sidebar: { count: "all" } };
+    const entry = (layout: { compact: boolean; platform: "ios" | "android" | "web" }) =>
+      React.createElement(TasksSidebarEntry, {
+        ...hostProps,
+        layout,
+        currentScreen: null,
+        openScreen: vi.fn(),
+        openPopover: vi.fn(),
+      });
+    // Compact native (phone): defaults to "none", opens no subscriptions.
+    await mount(entry({ compact: true, platform: "ios" }));
+    expect(renderer!.root.findAll((node) => (node.type as unknown) === "SidebarRow")).toHaveLength(1);
+    expect(fake.openSubscriptions()).toBe(0);
+    expect(fake.calls.filter((call) => call.method === "agents.list" || call.method === "workspaces.list")).toEqual([]);
+
+    // Explicit per-device override on phone re-enables sidebar counts.
+    const { deviceTasksStore } = await import("../../client/tasks/device-preferences");
+    await act(async () => { await deviceTasksStore().update({ sidebarCount: "all" }); });
+    expect(fake.openSubscriptions()).toBeGreaterThan(0);
+
+    // Clear local override back to default and check compact web + non-compact native tablet.
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+    stored = null;
+    delete holder.__betterPaseoDeviceTasksRuntime;
+    await mount(entry({ compact: true, platform: "web" }));
+    expect(fake.openSubscriptions()).toBeGreaterThan(0);
+    await act(async () => renderer!.unmount());
+    renderer = undefined;
+    delete holder.__betterPaseoDeviceTasksRuntime;
+    await mount(entry({ compact: false, platform: "ios" }));
+    expect(fake.openSubscriptions()).toBeGreaterThan(0);
   });
 });
 
@@ -233,7 +297,7 @@ describe("Tasks board screen, opt-in", () => {
     });
     expect(textOf(renderer!.root)).toContain("The Tasks board is off");
     expect(textOf(renderer!.root)).toContain("Tasks board in Better Paseo's settings");
-    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(rpc).toHaveBeenCalledTimes(1);
     expect(host.settingsHooks).toBe(0);
     expect(fake.openSubscriptions()).toBe(0);
   });
@@ -256,16 +320,16 @@ describe("Tasks board screen, opt-in", () => {
   it("opens straight onto the board on a reload: registered first, settings later", async () => {
     // contribute runs before the settings read answers; the route resolves against the screen at once.
     let answer!: (value: unknown) => void;
-    const registered: string[] = [];
+    const registered: Array<{ id: string; safeAreaBottom?: boolean }> = [];
     contributeTasks({
-      addScreen: (screen: { id: string }) => (registered.push(screen.id), () => {}),
+      addScreen: (screen: { id: string; safeAreaBottom?: boolean }) => (registered.push({ id: screen.id, safeAreaBottom: screen.safeAreaBottom }), () => {}),
       addSidebarHeaderItem: () => () => {},
       addSettingsScreen: () => () => {},
       addCommandCenterItem: () => () => {},
       openSettings: vi.fn(),
       rpc: () => new Promise((resolve) => (answer = resolve)),
     } as never);
-    expect(registered).toEqual(["tasks"]);
+    expect(registered).toEqual([{ id: "tasks", safeAreaBottom: false }]);
     await mount(screen());
     expect(textOf(renderer!.root)).toBe("");
     expect(fake.openSubscriptions()).toBe(0);
@@ -344,7 +408,7 @@ describe("Tasks board across a reconnect", () => {
 describe("Tasks registrations, opt-in", () => {
   it("opens from the shortcut and removes the listener when disabled or unloaded", async () => {
     vi.stubGlobal("__rnMockOS", "web");
-    vi.stubGlobal("navigator", { platform: "MacIntel" });
+    vi.stubGlobal("navigator", { platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/142.0 Electron/39.0 Safari/537.36" });
     const target = new EventTarget();
     vi.stubGlobal("window", target);
     const press = () => target.dispatchEvent(Object.assign(new Event("keydown", { cancelable: true }), { code: "KeyY", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true, repeat: false, isComposing: false }));
@@ -407,7 +471,7 @@ describe("Tasks registrations, opt-in", () => {
       const plugin = client(offRecord);
       contributeTasks(plugin.value as never);
       await flush();
-      expect(plugin.value.rpc).toHaveBeenCalledTimes(2);
+      expect(plugin.value.rpc).toHaveBeenCalledTimes(1);
       expect(plugin.kinds()).toEqual(["screen"]);
       expect(tasksEnabled()).toBe(false);
       expect(vi.getTimerCount()).toBe(0);
@@ -471,7 +535,7 @@ describe("Tasks registrations, opt-in", () => {
     const plugin = client(() => Promise.resolve({ status: "ready", revision: "1", values: { enabled: true } }));
     contributeTasks(plugin.value as never);
     await flush();
-    expect(plugin.value.rpc).toHaveBeenCalledWith(titleLanguageRpc, { language: "zh" });
+    expect(plugin.value.rpc).not.toHaveBeenCalledWith(titleLanguageRpc, expect.anything());
     expect(Object.fromEntries(plugin.active.map((entry) => [entry.kind, typeof entry.title === "function" ? entry.title() : entry.title]))).toEqual({
       screen: "任务",
       sidebar: "任务",
@@ -480,7 +544,7 @@ describe("Tasks registrations, opt-in", () => {
     updateEnhancerPreferences({ language: "en" });
     resolveTasksLanguage();
     await flush();
-    expect(plugin.value.rpc).toHaveBeenCalledWith(titleLanguageRpc, { language: "en" });
+    expect(plugin.value.rpc).not.toHaveBeenCalledWith(titleLanguageRpc, expect.anything());
     expect(Object.fromEntries(plugin.active.map((entry) => [entry.kind, typeof entry.title === "function" ? entry.title() : entry.title]))).toEqual({
       screen: "Tasks",
       sidebar: "Tasks",

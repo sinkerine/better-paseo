@@ -9,6 +9,19 @@ function disk(initial: string | null = null) {
 }
 
 describe("device Tasks preferences", () => {
+  it("keeps the legacy count readable when the sidebar overview is enabled", async () => {
+    const storage = disk(JSON.stringify({ ...defaults, sidebarCount: "input-only" }));
+    const store = createDeviceTasksStore(storage);
+    store.load(defaults);
+    expect(store.snapshot().values?.sidebarOverview).toBeUndefined();
+    await store.update({ sidebarOverview: true });
+    const restarted = createDeviceTasksStore(storage);
+    restarted.load(defaults);
+    expect(restarted.snapshot().values).toMatchObject({ sidebarCount: "input-only", sidebarOverview: true });
+    await restarted.update({ sidebarOverview: false });
+    expect(restarted.snapshot().values?.sidebarCount).toBe("input-only");
+  });
+
   it("migrates the host fields once, persists them, and ignores subsequent host changes", async () => {
     const storage = disk();
     const store = createDeviceTasksStore(storage);
@@ -40,8 +53,8 @@ describe("device Tasks preferences", () => {
     second.load(defaults);
     const listener = vi.fn();
     const unsubscribe = first.subscribe(listener);
-    await first.update({ showArchived: false, showEmptyGroups: false, hideSubtasks: true, laneWidth: "narrow" });
-    expect(first.snapshot().values).toEqual({ ...defaults, showArchived: false, showEmptyGroups: false, hideSubtasks: true, laneWidth: "narrow", titleLines: "2" });
+    await first.update({ showArchived: false, showEmptyGroups: false, autoCollapseEmptyLanes: true, hideSubtasks: true, laneWidth: "narrow" });
+    expect(first.snapshot().values).toEqual({ ...defaults, showArchived: false, showEmptyGroups: false, autoCollapseEmptyLanes: true, hideSubtasks: true, laneWidth: "narrow", titleLines: "2" });
     expect(second.snapshot().values).toEqual(defaults);
     expect(listener).toHaveBeenCalledTimes(1);
     unsubscribe();
@@ -51,7 +64,7 @@ describe("device Tasks preferences", () => {
   });
 
   it("strips every device edit from a save of unrelated shared settings", () => {
-    const next = { ...DEFAULT_TASKS_SETTINGS, board: { ...DEFAULT_TASKS_SETTINGS.board, hideSubtasks: true, showArchived: false, showEmptyGroups: false, laneWidth: "wide" as const, doneWindow: "7d" as const } };
+    const next = { ...DEFAULT_TASKS_SETTINGS, board: { ...DEFAULT_TASKS_SETTINGS.board, hideSubtasks: true, showArchived: false, showEmptyGroups: false, autoCollapseEmptyLanes: true, laneWidth: "wide" as const, doneWindow: "7d" as const } };
     expect(sharedTasksSettings(next, DEFAULT_TASKS_SETTINGS)).toEqual({ ...DEFAULT_TASKS_SETTINGS, board: { ...DEFAULT_TASKS_SETTINGS.board, doneWindow: "7d" } });
   });
 
@@ -142,22 +155,16 @@ describe("device Tasks preferences", () => {
     expect(storage.write).toHaveBeenCalledTimes(1);
   });
 
-  it("defaults hostScope to 'all', persists string[] selections, and rejects invalid hostScope values", async () => {
-    const storage = disk();
+  it("clears a per-device sidebarCount override via restore(null) so layout defaults apply again", async () => {
+    const storage = disk(JSON.stringify({ ...defaults, sidebarCount: "all" }));
     const store = createDeviceTasksStore(storage);
     store.load(defaults);
-    expect((store.snapshot().values as Record<string, unknown>)?.hostScope).toBe("all");
-    await store.update({ hostScope: ["host-b", "host-c"] } as Partial<typeof defaults>);
-    expect((store.snapshot().values as Record<string, unknown>)?.hostScope).toEqual(["host-b", "host-c"]);
-    const restarted = createDeviceTasksStore(storage);
-    restarted.load(defaults);
-    expect((restarted.snapshot().values as Record<string, unknown>)?.hostScope).toEqual(["host-b", "host-c"]);
-
-    for (const invalid of ["host-a", 123, [], [""], [123]]) {
-      const bad = createDeviceTasksStore(disk(JSON.stringify({ ...defaults, hostScope: invalid })));
-      bad.load(defaults);
-      expect(bad.snapshot().ready).toBe(false);
-      expect(bad.snapshot().error).toBeTruthy();
-    }
+    expect(store.snapshot().values?.sidebarCount).toBe("all");
+    await store.restore({ ...defaults, sidebarCount: null }, ["sidebarCount"]);
+    expect(store.snapshot().values?.sidebarCount).toBeNull();
+    // Reloading from persisted JSON treats null as unset so the layout default takes over.
+    const reloaded = createDeviceTasksStore(storage);
+    reloaded.load(defaults);
+    expect(reloaded.snapshot().values?.sidebarCount).toBeUndefined();
   });
 });

@@ -16,6 +16,7 @@ import {
   rememberedLane,
   resetBoardSessions,
   resolveBoardParams,
+  toggleLabelItem,
   type BoardParams,
 } from "../../client/tasks/board/params";
 import {
@@ -43,12 +44,83 @@ import { BOARD_STRINGS } from "../../client/tasks/board/strings";
 import { hostLanguage, resetTasksLanguage, resolveTasksLanguage } from "../../client/tasks/i18n";
 import { resetEnhancerPreferences, updateEnhancerPreferences } from "../../client/preferences";
 import { sampleCards } from "../../client/tasks/sample-cards";
-import { ACTIVE_LANE_ORDER, EMPTY_FILTERS, LANE_ORDER, type LaneId, type LaneModel, type TaskCard } from "../../client/tasks/model";
+import { ACTIVE_LANE_ORDER, EMPTY_FILTERS, LANE_ORDER, openOnHost, type LaneId, type LaneModel, type TaskCard } from "../../client/tasks/model";
 import { filterLanes, type TasksHandle } from "../../client/tasks/data";
 
 const defaults = { hideSubtasks: false, doneWindow: "24h" as const };
 
 describe("title refresh", () => {
+  it("accepts timeline eligibility changes while holding the title and position", () => {
+    const lanes = handle().lanes;
+    const first = lanes.done.cards[0]!;
+    const target = { ...first, id: "target", title: "Old title", autoReadTimeline: true };
+    const updated = { ...target, title: "New title", autoReadTimeline: false };
+    const last = { ...lanes, done: { ...lanes.done, cards: [first, target] } };
+    const next = { ...last, done: { ...last.done, cards: [updated, first] } };
+    expect(holdRevealingTitles(last, next, new Set([target.id])).done.cards)
+      .toEqual([first, { ...target, autoReadTimeline: false }]);
+  });
+
+  it("lets another host's task under the id take the row at once, not held as the revealing one", () => {
+    const lanes = handle().lanes;
+    const first = lanes.done.cards[0]!;
+    const studio = { id: "studio", label: "Studio", local: false, online: true };
+    const target = { ...first, id: "target", title: "Old title" };
+    const other = { ...target, title: "Studio's task", host: studio };
+    const last = { ...lanes, done: { ...lanes.done, cards: [first, target] } };
+    const next = { ...last, done: { ...last.done, cards: [other, first] } };
+    expect(holdRevealingTitles(last, next, new Set([target.id])).done.cards).toEqual([other, first]);
+  });
+
+  it("does not hold another host's renamed task while the board's own task under its id reveals a title", () => {
+    const lanes = handle().lanes;
+    const first = lanes.done.cards[0]!;
+    const studio = { id: "studio", label: "Studio", local: false, online: true };
+    // The board's own task left mid-reveal; Studio's task under the id took the row, and is renamed now.
+    const other = { ...first, id: "target", title: "Studio's task", host: studio };
+    const renamed = { ...other, title: "Studio's task, renamed" };
+    const last = { ...lanes, done: { ...lanes.done, cards: [first, other] } };
+    const next = { ...last, done: { ...last.done, cards: [renamed, first] } };
+    expect(holdRevealingTitles(last, next, new Set([other.id])).done.cards).toEqual([renamed, first]);
+  });
+
+  it("opens a provider subagent's card on its parent's tab, judged on the card pressed", () => {
+    const studio = { id: "studio", label: "Studio", local: false, online: true };
+    const sample = sampleCards().find((card) => card.id === "sample-done")!;
+    const sub: TaskCard = { ...sample, id: "sub", subagent: { subtitle: null }, parent: { id: "parent", title: "Parent", missing: false, archived: false } };
+    const open = vi.fn();
+    openOnHost(sub.id, sub, open);
+    openOnHost(sub.id, { ...sub, host: studio }, open);
+    // Another id named from the card (a parent link) is opened as named.
+    openOnHost("parent", sub, open);
+    expect(open.mock.calls).toEqual([["parent"], ["parent", studio], ["parent"]]);
+  });
+
+  it("accepts availability and status while holding the title and position", () => {
+    const lanes = handle().lanes;
+    const first = lanes.done.cards[0]!;
+    const target = { ...first, id: "target", title: "Old title", autoReadTimeline: true };
+    const availability = { issue: null, blocked: { read: { code: "directory_missing" as const, detail: "/fixture/missing" } } };
+    const updated = { ...target, title: "New title", status: "failed" as const, availability };
+    const last = { ...lanes, done: { ...lanes.done, cards: [first, target] } };
+    const next = { ...last, done: { ...last.done, cards: [updated, first] } };
+    expect(holdRevealingTitles(last, next, new Set([target.id])).done.cards)
+      .toEqual([first, { ...target, status: "failed", availability }]);
+  });
+
+  it("does not duplicate a historical child when its parent's old title is still revealing", () => {
+    const sample = sampleCards().find((card) => card.id === "sample-done")!;
+    const child: TaskCard = { ...sample, id: "child", title: "Child", lane: "archived", status: "archived", archived: "agent", children: [], parent: { id: "parent", title: "Old title", missing: false, archived: false } };
+    const parent: TaskCard = { ...sample, id: "parent", title: "Old title", lane: "archived", status: "archived", archived: "agent", parent: null, children: [{ id: child.id, title: child.title, status: child.status, lane: child.lane, timing: child.timing }] };
+    const lanes = handle().lanes;
+    const previous = { ...lanes, archived: { ...lanes.archived, cards: [parent, child] } };
+    const next = { ...lanes, archived: { ...lanes.archived, cards: [{ ...parent, title: "New title", children: [] }, { ...child, parent: { ...child.parent!, detached: true as const } }] } };
+    const held = holdRevealingTitles(previous, next, new Set([parent.id]));
+    const filtered = filterLanes(held, { ...EMPTY_FILTERS, hideSubtasks: true });
+    expect(filtered.archived.cards.map((card) => card.id)).toEqual([parent.id]);
+    expect(filtered.archived.cards[0]?.children.map((row) => row.id)).toEqual([child.id]);
+  });
+
   it.each(LANE_ORDER)("holds only the revealing card at its old position, then accepts the final update once (%s)", (lane) => {
     const lanes = handle().lanes;
     const first = { ...lanes.done.cards[0]!, id: "first", lane };
@@ -118,6 +190,7 @@ describe("board params", () => {
       workspaceIds: ["wks_1", "wks,2"],
       providers: ["claude", "codex"],
       labels: ["上游 PR", "a/b%c"],
+      hosts: ["host-a", "host,b"],
       hideSubtasks: false,
       doneWindow: "7d",
       sort: { key: "branch", direction: "desc" },
@@ -143,6 +216,41 @@ describe("board params", () => {
       ...EMPTY_PARAMS,
       workspaceIds: ["ok"],
     });
+  });
+
+  it("canonicalizes duplicate-key and blank label params across decode, toggle, chips, counts and filtering", () => {
+    const decoded = decodeBoardParams({ label: "Urgent,URGENT,%20%20,Needs%20%20Review,needs%20review" });
+    expect(decoded.labels).toEqual(["Urgent", "Needs Review"]);
+    expect(activeFilterCount(decoded, defaults)).toBe(2);
+
+    // Blank-only label params decode to empty so activeFilterCount is 0 (no "Clear filters" when unfiltered).
+    const blankOnly = decodeBoardParams({ label: "%20%20, ,%09" });
+    expect(blankOnly.labels).toEqual([]);
+    expect(isEmptyParams({ label: "%20%20, " })).toBe(true);
+    expect(activeFilterCount(blankOnly, defaults)).toBe(0);
+
+    // Un-canonicalized params passed directly still produce one chip per key, accurate counts, and 0 for blanks.
+    const rawParams: BoardParams = { ...EMPTY_PARAMS, labels: ["Urgent", "URGENT", "   "] };
+    expect(activeFilterCount(rawParams, defaults)).toBe(1);
+    expect(activeFilterCount({ ...EMPTY_PARAMS, labels: ["   ", "\t"] }, defaults)).toBe(0);
+    const tasks = handle();
+    tasks.labels = [{ name: "URGENT", color: "#d88381" }];
+    const options = buildFilterOptions(tasks, rawParams);
+    const chips = activeChips(rawParams, defaults, options, BOARD_STRINGS.en);
+    expect(chips).toHaveLength(1);
+    expect(chips[0]).toMatchObject({ value: "URGENT", color: "#d88381" });
+    expect(chips[0]!.clear(rawParams).labels).toEqual([]);
+    expect(activeChips({ ...EMPTY_PARAMS, labels: ["   "] }, defaults, options, BOARD_STRINGS.en)).toEqual([]);
+
+    // Unknown selected labels use the normalized name for both option id and label.
+    const unknownOptions = buildFilterOptions(tasks, { ...EMPTY_PARAMS, labels: ["  foo   bar  "] });
+    const unknown = unknownOptions.labels.find((option) => option.label === "foo bar");
+    expect(unknown).toMatchObject({ id: "foo bar", label: "foo bar", on: true });
+
+    // toggleLabelItem normalizes on add, ignores blanks, and collapses duplicates on toggle.
+    expect(toggleLabelItem(["  "], "  New   Tag  ")).toEqual(["New Tag"]);
+    expect(toggleLabelItem(["Urgent"], "   ")).toEqual(["Urgent"]);
+    expect(toggleLabelItem(["Urgent", "URGENT"], "urgent")).toEqual([]);
   });
 
   it("resolves switches that follow the settings", () => {
@@ -323,7 +431,7 @@ function handle(): TasksHandle {
     counts: { needsInput: 1, running: 2, review: 2, done: 1, archived: 0 },
     byId: new Map(cards.map((card) => [card.id, card])),
     workspaces: [
-      { id: "wks_sample", name: "tasks-board", projectId: "prj_sample", projectName: "better-paseo", projectPath: "/Users/luke/better-paseo" },
+      { id: "wks_sample", name: "tasks-board", projectId: "prj_sample", projectName: "better-paseo", projectPath: "/Users/alice/better-paseo" },
       { id: "wks_other", name: "main", projectId: "prj_other", projectName: "paseo" },
     ],
     providers: [
@@ -347,7 +455,7 @@ function handle(): TasksHandle {
 }
 
 describe("filter options", () => {
-  it("counts visible agent subtasks across groups and excludes provider subagents", () => {
+  it("counts visible subtasks across groups when their display is toggled", () => {
     const tasks = handle();
     const base = tasks.lanes.running.cards[0]!;
     tasks.labels = base.labels;
@@ -359,14 +467,14 @@ describe("filter options", () => {
     for (const lane of LANE_ORDER) tasks.lanes[lane] = { ...tasks.lanes[lane], cards: lane === "running" ? [parent, child] : [] };
     const shown = buildFilterOptions(tasks, { ...EMPTY_PARAMS, hideSubtasks: false });
     const hidden = buildFilterOptions(tasks, { ...EMPTY_PARAMS, hideSubtasks: true });
-    expect(shown.agents.find((option) => option.id === base.provider)?.count).toBe(2);
+    expect(shown.agents.find((option) => option.id === base.provider)?.count).toBe(3);
     expect(hidden.agents.find((option) => option.id === base.provider)?.count).toBe(1);
-    expect(shown.workspaceGroups[0]!.items[0]!.count).toBe(2);
+    expect(shown.workspaceGroups[0]!.items[0]!.count).toBe(3);
     expect(hidden.workspaceGroups[0]!.items[0]!.count).toBe(1);
-    expect(projectOptions(shown)[0]!.count).toBe(2);
+    expect(projectOptions(shown)[0]!.count).toBe(3);
     expect(projectOptions(hidden)[0]!.count).toBe(1);
     for (const label of base.labels) {
-      expect(shown.labels.find((option) => option.id === label.name)?.count).toBe(2);
+      expect(shown.labels.find((option) => option.id === label.name)?.count).toBe(3);
       expect(hidden.labels.find((option) => option.id === label.name)?.count).toBe(1);
     }
   });
@@ -403,7 +511,7 @@ describe("filter options", () => {
     // Five active cards plus the done card in this workspace, and the archived copy in the other.
     expect(options.workspaceGroups[0]!.items[0]).toMatchObject({ id: "wks_sample", count: 6, on: false });
     expect(options.workspaceGroups[1]!.items[0]).toMatchObject({ id: "wks_other", count: 1, on: false });
-    expect(options.workspaceGroups[0]!.projectPath).toBe("/Users/luke/better-paseo");
+    expect(options.workspaceGroups[0]!.projectPath).toBe("/Users/alice/better-paseo");
     expect(options.agents).toEqual([
       { id: "claude", label: "Claude", count: 5, on: false },
       { id: "codex", label: "Codex", count: 2, on: true },
@@ -492,6 +600,18 @@ describe("filter options", () => {
     expect(chips[1]!.clear(params).workspaceIds).toEqual(["wks_p1", "wks_p2", "wks_s1", "wks_p3", "wks_gone"]);
     const one = { ...EMPTY_PARAMS, workspaceIds: ["wks_o2"] };
     expect(activeChips(one, defaults, buildFilterOptions(tasks, one), BOARD_STRINGS.zh).map((chip) => chip.value)).toEqual(["web / feat/nav"]);
+  });
+
+  it("selects projectless workspaces separately from stale workspace filters", () => {
+    const tasks = { ...handle(), workspaces: [
+      { id: "wks_a", name: "Notes", projectId: null, projectName: "No project", folder: "notes" },
+      { id: "wks_b", name: "Review", projectId: null, projectName: "No project", folder: "review" },
+    ] };
+    const params = { ...EMPTY_PARAMS, workspaceIds: ["wks_gone"] };
+    const options = buildFilterOptions(tasks, params);
+    const projects = projectOptions(options);
+    expect(projects.map(({ label }) => label)).toEqual(["No project"]);
+    expect(toggleProject(params, projects[0]!).workspaceIds).toEqual(["wks_gone", "wks_a", "wks_b"]);
   });
 
   it("picks a project as all of its workspaces", () => {
@@ -653,6 +773,9 @@ describe("stops restored from the server", () => {
     expect([...restoredStops(own, restored, cards)].sort()).toEqual(["mine", "never", "quiet"]);
     expect(restoredStops(own, new Map(), cards)).toBe(own);
     expect(restoredStops(own, new Map([["unknown", "x"]]), cards)).toBe(own);
+    // Another host's task under a stopped id is not the one stopped.
+    const studio = { id: "studio", label: "Studio", local: false, online: true };
+    expect(restoredStops(own, new Map([["quiet", "2026-10-20T10:00:00.000Z"]]), new Map([["quiet", { ...cards.get("quiet")!, host: studio }]]))).toBe(own);
   });
 });
 
@@ -674,6 +797,14 @@ describe("stopped manually", () => {
     expect(withStopReasons(lanes, new Set(["sample-running"]), "x")).toBe(lanes);
     expect(withStopReasons(lanes, stopped, "已手动停止").review.cards.find((card) => card.id === "sample-unread")).toBe(unread);
     expect(withStopReasons(lanes, new Set(), "x")).toBe(lanes);
+  });
+
+  it("leaves another host's task under a stopped id unmarked", () => {
+    const studio = { id: "studio", label: "Studio", local: false, online: true };
+    const lanes = handle().lanes;
+    const remote = { ...lanes, done: { ...lanes.done, cards: lanes.done.cards.map((card) => ({ ...card, host: studio })) } };
+    const out = withStopReasons(remote, new Set(["sample-done"]), "已手动停止");
+    expect(out.done.cards.find((card) => card.id === "sample-done")!.stoppedManually).toBeUndefined();
   });
 });
 

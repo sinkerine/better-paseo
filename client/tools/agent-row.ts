@@ -30,6 +30,9 @@ export interface AgentRow {
 const OPERATIONS: Partial<Record<PaseoToolKind, { running: string; done: string; base: string; icon: string }>> = {
   get_agent_status: { running: "Checking status", done: "Status", base: "Status", icon: "Activity" },
   get_agent_activity: { running: "Reading activity", done: "Activity", base: "Activity", icon: "History" },
+  subscribe_agent: { running: "Subscribing", done: "Subscribed", base: "Subscribe", icon: "Bell" },
+  unsubscribe_agent: { running: "Unsubscribing", done: "Unsubscribed", base: "Unsubscribe", icon: "BellOff" },
+  list_agent_subscriptions: { running: "Listing subscriptions", done: "Subscriptions", base: "List subscriptions", icon: "List" },
   list_agents: { running: "Listing agents", done: "Listed agents", base: "List agents", icon: "Users" },
   list_pending_permissions: { running: "Checking permissions", done: "Pending permissions", base: "Pending permissions", icon: "Shield" },
   cancel_agent: { running: "Canceling turn", done: "Canceled turn", base: "Cancel turn", icon: "CircleStop" },
@@ -44,6 +47,8 @@ const NOTIFICATION_TONE: Record<AgentStatus, { tone: AgentRow["tone"]; iconTone?
   finished: { tone: "default", iconTone: "success" },
   errored: { tone: "danger" },
   "needs permission": { tone: "warning" },
+  "was archived": { tone: "default" },
+  "was deleted": { tone: "default" },
   "was closed": { tone: "default" },
   "was canceled": { tone: "default" },
   message: { tone: "default" },
@@ -74,10 +79,12 @@ export function summarizeAgentRow(view: ToolCallView): AgentRow | undefined {
     const agent = view.subAgent;
     const actions = agent.actions?.length ?? 0;
     const failed = view.status === "failed";
-    const type = agent.subAgentType ? agent.subAgentType[0]!.toUpperCase() + agent.subAgentType.slice(1) : undefined;
+    const target = firstLine(agent.description) ?? agent.subAgentType ?? "Agent task";
+    const label = agent.subAgentType ? agent.subAgentType[0]!.toUpperCase() + agent.subAgentType.slice(1) : undefined;
+    const type = label?.toLowerCase() === target.toLowerCase() ? undefined : label;
     return {
       verb: view.status === "running" ? "Running subtask" : failed ? "Subtask failed" : "Subtask",
-      target: firstLine(agent.description) ?? agent.subAgentType ?? "Agent task",
+      target,
       meta: failed ? compact([type, failure]) :
         compact([type, actions > 0 ? `${actions} action${actions === 1 ? "" : "s"}` : undefined]),
       tone: failed ? "danger" : "default", icon: "Workflow",
@@ -129,9 +136,16 @@ export function summarizeAgentRow(view: ToolCallView): AgentRow | undefined {
       const updates = op.facts.find((fact) => fact.label === "Updates")?.value;
       return { ...row, meta: updates ? [`${updates} update${updates === "1" ? "" : "s"}`] : [] };
     }
+    case "unsubscribe_agent":
+      return op.facts.some((fact) => fact.value === "Already unsubscribed") ? { ...row, verb: "Already unsubscribed" } : row;
+    case "subscribe_agent":
+      return { ...row, meta: compact([op.agentStatus]) };
+    case "list_agent_subscriptions":
     case "list_agents": {
       const agents = op.agents ?? [];
-      return { ...row, target: count(agents.length, "agent"), meta: [statusCounts(agents.map((agent) => agent.status))] };
+      const target = op.totalAgents && op.totalAgents > agents.length
+        ? String(agents.length) + " of " + count(op.totalAgents, "agent") : count(agents.length, "agent");
+      return { ...row, target, meta: [statusCounts(agents.map((agent) => agent.status))] };
     }
     case "list_pending_permissions": {
       const requests = op.permissions ?? [];
@@ -166,7 +180,10 @@ const CATALOG_WORDS: Record<PaseoCatalogData["kind"], { running: string; done: s
   provider: { running: "Inspecting provider", done: "Provider", icon: "ScanSearch" },
 };
 
-/** The provider catalog reads as what it found: "Providers 7 available", "Models Codex · 7 models". */
+/**
+ * The provider catalog reads as what it found: "Providers 7 available", "Models Codex · 7 models".
+ * An answer with no readable list shows no count: "0" is kept for a list the daemon sent empty.
+ */
 function catalogRow(catalog: PaseoCatalogData, status: string, failure: string | undefined): AgentRow {
   const words = CATALOG_WORDS[catalog.kind];
   const provider = providerName(catalog.provider);
@@ -175,16 +192,18 @@ function catalogRow(catalog: PaseoCatalogData, status: string, failure: string |
   if (status === "running") return { ...base, verb: words.running, target: provider };
   switch (catalog.kind) {
     case "providers": {
-      const providers = catalog.providers ?? [];
+      const providers = catalog.providers;
+      if (!providers) return { ...base, verb: words.done };
       const available = providers.filter((entry) => entry.available).length;
       return { ...base, verb: words.done, target: `${available} available`,
         meta: available < providers.length ? [`${providers.length - available} unavailable`] : [] };
     }
     case "models": {
-      const models = catalog.models ?? [];
-      return { ...base, verb: words.done, target: provider, meta: [count(models.length, "model")] };
+      const models = catalog.models;
+      return { ...base, verb: words.done, target: provider, meta: models ? [count(models.length, "model")] : [] };
     }
-    case "profiles": return { ...base, verb: words.done, target: count(catalog.profiles?.length ?? 0, "profile") };
+    case "profiles": return { ...base, verb: words.done,
+      target: catalog.profiles ? count(catalog.profiles.length, "profile") : undefined };
     case "provider": {
       const found = catalog.providers?.[0];
       return { ...base, verb: words.done, target: found?.label ?? provider,
@@ -201,7 +220,7 @@ export function shortAgentId(id: string): string {
 
 const PROVIDER_NAMES: Record<string, string> = {
   claude: "Claude", codex: "Codex", cursor: "Cursor", grok: "Grok", gemini: "Gemini", copilot: "Copilot",
-  opencode: "OpenCode", omp: "OMP", pi: "Pi", antigravity: "Antigravity", deepseek: "DeepSeek", ollama: "Ollama",
+  opencode: "OpenCode", omp: "OMP", pi: "Pi", antigravity: "Antigravity", minimax: "MiniMax", deepseek: "DeepSeek", kiro: "Kiro", ollama: "Ollama",
 };
 
 /** `cursor/grok-4.7` names its harness first. */

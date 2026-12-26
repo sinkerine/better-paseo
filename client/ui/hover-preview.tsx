@@ -1,3 +1,4 @@
+import { SHEET_EDGE } from "./tokens/sheet";
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
   Animated, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View,
@@ -5,11 +6,16 @@ import {
 } from "react-native";
 import type { ExtendedThemeTokens } from "../components/theme-tokens";
 import { radiusV2, space, withAlpha } from "../components/theme-tokens";
-import { selectionSurface } from "../components/selection-actions";
+import { ReplyBlockMenu } from "../components/reply-block-menu";
+import { useBlockContextMenu } from "../components/use-block-context-menu";
+import { selectionMenuTarget, selectionSurface } from "../components/selection-actions";
+import { surfaceProps } from "../components/view-props";
+import { bindSelectionScopeElement, selectionScopeDataSet, SelectionTranslationContext } from "../translation/selection";
 import { bindPreviewMaximize, bindPreviewPointer, watchNextPointerMove, watchPointerOutside, dropSelectionIn, openPreviewLayer } from "../web";
 import { useInputCapabilities } from "./use-input-capabilities";
 import { cssShadow } from "./tokens/css-shadow";
-import { floatShadow } from "./tokens/float";
+import { floatShadow, PREVIEW_HEADER, previewHeaderLook, scrollEdgeShadow } from "./tokens/float";
+import { edgeTone, floatEdge } from "./edge";
 import { DEFAULT_PREFERENCES, useEnhancerPreferences } from "../preferences";
 import { SafeInset } from "./safe-inset";
 import { phoneChrome, PREVIEW_LIMIT, pressPreviewFrame, pressPreviewOrigin } from "./press-preview-placement";
@@ -18,7 +24,7 @@ import { previewEdgeResponders, previewEdgeStyle, toolbarResponder, type FrameDr
 import { ProseRedrawContext, ProseSelectionContext } from "./prose-text";
 import { HScroll } from "./h-scroll";
 import { createPreviewViewport, PreviewScrollerContext, PreviewViewportContext, type PreviewScroller } from "./preview-scroller";
-import { ToolbarButton, ToolbarIcon, TooltipAlignContext } from "./toolbar-button";
+import { TimelineToolbarContext, ToolbarButton, ToolbarGapContext, ToolbarIcon, TooltipAlignContext, TooltipSideContext } from "./toolbar-button";
 import { Glyph } from "../components/glyph";
 import { RunningDot } from "./running-dot";
 import { bindPreviewTail, DETAILS_FOLLOW, HOVER_FOLLOW, nativePreviewTail, PREVIEW_SETTLE_MS, previewFollowsTail, type PreviewFollowBand } from "./preview-tail";
@@ -28,11 +34,15 @@ import { useDetailsBodyScroll } from "../details/shell/body-handover";
 import { usePreviewEntrance } from "./use-preview-entrance";
 import { BlockPlacementContext, DetailsShellContext, type DetailsShellValue } from "../details/contracts";
 import { detailsApi } from "../details/details-store";
+import { BottomFade } from "../details/chrome/bottom-fade";
 import { DetailsHeader } from "../details/chrome/details-header";
 import { DetailsToolbar, type DetailsWrap } from "../details/chrome/details-toolbar";
 import { BackToLatestPill } from "../details/chrome/back-to-latest";
 import { ZoomBadge } from "../details/chrome/zoom-badge";
 import { usePinchZoom } from "../details/shell/pinch-zoom";
+import { usePublishZoomControls } from "../details/shell/zoom-controls";
+import { createNativeStickySource, createWebStickySource, DetailsStickySourceContext } from "../details/sticky-step";
+import { ScrollStickyContext } from "./scroll-sticky";
 import { TextZoomContext } from "./text-zoom";
 
 /** Prevent a path inside a preview-enabled header from opening a second layer. */
@@ -66,6 +76,8 @@ export interface PreviewActions {
   remembered?: PreviewMemory | null;
   /** The body fills a fixed height: the maximized window, or one the reader has sized. */
   fill: boolean;
+  bodyScrolled?: boolean;
+  setBodyScrolled?(scrolled: boolean): void;
   /** The preview's line wrap, on until the reader turns it off. */
   wrap?: { on: boolean; disabled?: boolean; toggle(): void; tokens: ExtendedThemeTokens };
   /** Question transcripts always wrap, including their toolbar title. */
@@ -74,6 +86,12 @@ export interface PreviewActions {
   openInPanel?(): void;
 }
 export const PreviewActionsContext = createContext<PreviewActions | null>(null);
+/**
+ * In the details chrome, whether the body has scrolled from its top (heard
+ * through `setBodyScrolled`): the toolbar then casts its edge over it. Its
+ * own context, so the flip redraws the bar and not the body.
+ */
+export const DetailsBodyScrolledContext = createContext(false);
 
 /** Keep prose wrapped; optionally leave the wrap control visible and disabled. */
 export function AlwaysWrapPreview({ children, keepControl = false }: { children: ReactNode; keepControl?: boolean }) {
@@ -198,7 +216,7 @@ export function useHoverPreview(enabled: boolean, memoryKey?: string, options?: 
   }, [cancel]);
   const enter = useCallback(() => {
     cancel();
-    if (!hoverActive || rested.current) return;
+    if (!hoverActive || rested.current || interacting.current) return;
     if (!open) {
       timer.current = setTimeout(() => {
         timer.current = null;
@@ -318,6 +336,7 @@ function WebPreview({ preview, tokens, wraps = true, wrapDisabled, children }: {
   const [linesFit, setLinesFit] = useState(false);
   // Kept across Maximize, which re-renders this panel rather than remounting it.
   const [wrapOn, toggleWrap] = usePanelWrap(remembered?.wrap ?? null);
+  const [bodyScrolled, setBodyScrolled] = useState(false);
   useEffect(() => {
     if (memoryKey) rememberPreview(memoryKey, { wrap: wrapOn });
   }, [memoryKey, wrapOn]);
@@ -373,6 +392,8 @@ function WebPreview({ preview, tokens, wraps = true, wrapDisabled, children }: {
         close: preview.close,
         popped: preview.popped,
         fill: preview.maximized || preview.placed,
+        bodyScrolled,
+        setBodyScrolled,
         wrap: wraps ? { on: wrapDisabled || wrapOn, disabled: wrapDisabled ?? linesFit, toggle: toggleWrap, tokens } : undefined,
         memoryKey,
         remembered,
@@ -411,7 +432,7 @@ export function PreviewPanelSample({ tokens, children }: { tokens: ExtendedTheme
         fill: false,
         wrap: { on: wrapOn, toggle: toggleWrap, tokens },
       }}>
-        <View {...selectionSurface} style={[styles.panel, panelLook(tokens), styles.sample]}>
+        <View {...selectionSurface} style={[styles.panel, panelLook(tokens, false), styles.sample]}>
           {children}
         </View>
       </PreviewActionsContext.Provider>
@@ -421,11 +442,11 @@ export function PreviewPanelSample({ tokens, children }: { tokens: ExtendedTheme
 
 function noop(): void {}
 
-function panelLook(tokens: ExtendedThemeTokens) {
+/** `floating` false: the settings sample, in the page with its edge but no shadow to float on. */
+function panelLook(tokens: ExtendedThemeTokens, floating = true) {
   return {
     backgroundColor: tokens.surface0,
-    borderColor: tokens.v2.border,
-    boxShadow: floatShadow(tokens),
+    ...floatEdge(edgeTone(tokens.v2.border, tokens.foreground, tokens.isDark), floating ? floatShadow(tokens) : null),
   };
 }
 
@@ -438,14 +459,12 @@ function panelLook(tokens: ExtendedThemeTokens) {
 function pressLook(tokens: ExtendedThemeTokens) {
   return {
     backgroundColor: tokens.surface0,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: withAlpha(tokens.foreground, tokens.isDark ? 0.18 : 0.14),
-    boxShadow: cssShadow({
+    ...floatEdge(withAlpha(tokens.foreground, tokens.isDark ? 0.18 : 0.14), cssShadow({
       ...tokens.v2.elevation.overlay,
       shadowOffset: { width: 0, height: 4 },
       shadowRadius: 12,
       shadowOpacity: tokens.isDark ? 0.3 : 0.12,
-    }),
+    })),
   };
 }
 
@@ -654,17 +673,23 @@ function measureWidth(node: unknown, done: (width: number) => void) {
 export function HoverPreviewHeader(props: HoverPreviewHeaderProps) {
   const chrome = useContext(PreviewChromeContext);
   const shell = useContext(DetailsShellContext);
-  return chrome === "details" && shell ? <DetailsPreviewHeader {...props} shell={shell} /> : <HoverPanelHeader {...props} />;
+  return <TimelineToolbarContext.Provider value><ToolbarGapContext.Provider value={space.xs}><TooltipSideContext.Provider value="below">
+    {chrome === "details" && shell ? <DetailsPreviewHeader {...props} shell={shell} /> : <HoverPanelHeader {...props} />}
+  </TooltipSideContext.Provider></ToolbarGapContext.Provider></TimelineToolbarContext.Provider>;
 }
 
 interface HoverPreviewHeaderProps {
   tokens: ExtendedThemeTokens;
+  /** Horizontal content inset for this block's details chrome. */
+  detailsInset?: number;
   /** A glyph name or the content's own icon, beside its name or size in the centre. */
   icon?: ReactNode;
   /** The current tool's type: the icon's hover label and title when the centre is free. */
   iconLabel?: string;
   /** Controls after the line-wrap button, such as a grouped tool's pager. */
   left?: ReactNode;
+  /** The content's translate button: at the right, just after its copy buttons. */
+  translate?: ReactNode;
   center?: ReactNode;
   /**
    * Facts about the content, such as a picture's size: in the hover bar's
@@ -676,10 +701,12 @@ interface HoverPreviewHeaderProps {
   streaming?: boolean;
   /** Give wider question controls their own space before truncating the title. */
   fitControls?: boolean;
+  /** The details toolbar's text size controls; off for content they do not size. */
+  textSize?: boolean;
   children?: ReactNode;
 }
 
-function HoverPanelHeader({ tokens, icon, iconLabel, left, center: centerProp, meta, streaming = false, fitControls = false, children }: HoverPreviewHeaderProps) {
+function HoverPanelHeader({ tokens, icon, iconLabel, left, translate, center: centerProp, meta, streaming = false, fitControls = false, children }: HoverPreviewHeaderProps) {
   const center = centerProp ?? meta;
   const actions = useContext(PreviewActionsContext);
   const toolbarDrag = useContext(PreviewDragContext);
@@ -708,7 +735,7 @@ function HoverPanelHeader({ tokens, icon, iconLabel, left, center: centerProp, m
   return (
     <View
       testID="hover-preview-header"
-      style={[styles.header, { backgroundColor: tokens.v2.surface1, borderBottomColor: tokens.v2.borderSubtle }]}
+      style={[styles.header, previewHeaderLook(tokens), actions?.bodyScrolled && { boxShadow: scrollEdgeShadow(tokens.isDark) }]}
     >
       <View ref={toolbarRef} testID="hover-preview-toolbar" {...(toolbarDrag ?? {})} style={[styles.toolbar, Platform.OS === "web" && styles.grab]}>
         <View testID="hover-preview-start" style={[styles.toolbarStart, fitControls && styles.toolbarControls]}>
@@ -756,10 +783,11 @@ function HoverPanelHeader({ tokens, icon, iconLabel, left, center: centerProp, m
             ) : null)}
           </View>
         ) : null}
-        <View style={[styles.toolbarEnd, fitControls && styles.toolbarControls]}>
+        <View testID="hover-preview-end" style={[styles.toolbarEnd, fitControls && styles.toolbarControls]}>
           {/* The group ends at the panel's right edge: names open leftwards. */}
           <TooltipAlignContext.Provider value="end">
             {toolbar}
+            {translate}
             {panelButton}
             {windowButton}
             {closeButton}
@@ -775,21 +803,22 @@ function HoverPanelHeader({ tokens, icon, iconLabel, left, center: centerProp, m
  * The details panel's header and toolbar from the hover bar's props: the
  * block names itself in the header (title, icon and subtitle from the shell's
  * entry, the content's own as a fallback); the toolbar keeps wrap and `left`,
- * then the copies and full screen. What the bar drew under itself stays under
+ * then the copies, the translate button and full screen. What the bar drew under itself stays under
  * the toolbar.
  */
-function DetailsPreviewHeader({ tokens, icon, iconLabel, left, center, meta, streaming = false, children, shell }: HoverPreviewHeaderProps & {
+function DetailsPreviewHeader({ tokens, icon, iconLabel, left, translate, center, meta, streaming = false, textSize = true, children, shell, detailsInset }: HoverPreviewHeaderProps & {
   shell: DetailsShellValue;
 }) {
   const actions = useContext(PreviewActionsContext);
+  const scrolled = useContext(DetailsBodyScrolledContext);
   const [toolbar, ...rest] = React.Children.toArray(children);
   // A picture's size, which the hover bar draws in its middle, joins the subtitle.
   const facts = meta ?? (icon === "Image" ? center : undefined);
   return (
     <View testID="details-chrome" style={[styles.detailsChrome, { backgroundColor: tokens.surface0 }]}>
       <DetailsHeader shell={shell} tokens={tokens} icon={icon} titleText={iconLabel}
-        title={facts === center ? undefined : center} meta={facts} streaming={streaming} />
-      <DetailsToolbar shell={shell} tokens={tokens} wrap={detailsWrap(actions, shell.entry.kind)} left={left}>
+        title={facts === center ? undefined : center} meta={facts} streaming={streaming} horizontalInset={detailsInset} />
+      <DetailsToolbar shell={shell} tokens={tokens} wrap={detailsWrap(actions, shell.entry.kind)} left={left} translate={translate} horizontalInset={detailsInset} shadow={scrolled} textSize={textSize}>
         {toolbar}
       </DetailsToolbar>
       {rest}
@@ -814,11 +843,29 @@ function detailsWrap(actions: PreviewActions | null, kind: DetailsShellValue["en
  * and a stream it follows lets go past 48 from the end and follows again
  * within 8; while let go, "Back to latest" counts the lines that came since.
  * The hover panel keeps its one slack unless `follow` sets a band.
+ *
+ * `stickySteps` marks a body whose opened work steps pin their rows
+ * (`sticky-step.tsx`). The web pins them with `position: sticky`, which holds
+ * to the nearest scroller, so with lines unwrapped the body itself scrolls
+ * sideways there instead of a sideways scroller inside it.
+ *
+ * `onScrolledChange` hears, in the details chrome, whether the body has
+ * scrolled down from its top, so a bar above it can cast an edge over the
+ * content it now covers.
  */
-export function HoverPreviewBody({ children, streaming = false, follow }: {
+export function HoverPreviewBody({ children, streaming = false, follow, fullBleed = false, fillContent = false, filePreview = false, rightInset, stickySteps = false, onScrolledChange, scrollToTopRef }: {
   children: ReactNode;
+  /** The content takes the body's whole height (an embedded page that scrolls itself), not its own. */
+  fillContent?: boolean;
+  /** File text scrolls its top padding away. A rendered page owns that padding itself. */
+  filePreview?: boolean;
   streaming?: boolean;
   follow?: PreviewFollowBand;
+  fullBleed?: boolean;
+  rightInset?: number;
+  stickySteps?: boolean;
+  onScrolledChange?(scrolled: boolean): void;
+  scrollToTopRef?: React.RefObject<((y?: number) => void) | null>;
 }) {
   const actions = useContext(PreviewActionsContext);
   const details = useContext(PreviewChromeContext) === "details";
@@ -840,15 +887,34 @@ export function HoverPreviewBody({ children, streaming = false, follow }: {
   // scrolls the body up itself. Scrolled down, it is a scroller like any other.
   const shell = useContext(DetailsShellContext);
   const pulls = Boolean(report) && Platform.OS !== "web" && shell !== null && shell.form !== "side";
-  // The phone drawer's pinch sets its text size.
-  const zoom = report ? shell?.zoom : undefined;
+  // Embedded pages own their pinch inside the frame.
+  const zoom = !fillContent && report && Platform.OS !== "web" ? shell?.zoom : undefined;
   const pinch = usePinchZoom(zoom, report ? scroller.value : null);
   const [bodyTop, setBodyTop] = useState(true);
   const bodyTopRef = useRef(true);
+  // Told only when it flips: the latest listener, read at the scroll.
+  const onBodyScrolled = details ? onScrolledChange ?? actions?.setBodyScrolled : actions?.setBodyScrolled;
+  const scrolledListener = useRef(onBodyScrolled);
+  scrolledListener.current = onBodyScrolled;
+  const scrolledRef = useRef<boolean | undefined>(undefined);
+  const noteOffset = useCallback((offset: number) => {
+    const scrolled = offset > 0;
+    if (scrolled === scrolledRef.current) return;
+    scrolledRef.current = scrolled;
+    scrolledListener.current?.(scrolled);
+  }, []);
   // iOS text sets its size only as it draws, so a new zoom mounts the content
   // again: text kept the old size's frame, and a command band cut its last line.
   const textZoom = useContext(TextZoomContext);
-  const redrawKey = Platform.OS === "ios" ? textZoom : undefined;
+  const redrawKey = Platform.OS === "ios" ? (typeof textZoom === "number" ? textZoom : textZoom.scale) : undefined;
+  // An opened work step pins its row to the body's top (`sticky-step.tsx`).
+  const [nativeSticky] = useState(() => createNativeStickySource({
+    content: () => (scroller.ref.current as unknown as { getInnerViewRef?(): unknown } | null)?.getInnerViewRef?.() ?? null,
+    offset: () => scroller.value.offset(),
+    scrollTo: (top) => scroller.ref.current?.scrollTo({ y: top, animated: false }),
+  }));
+  // A table's corner control pins to the body's top the same way (`markdown/render/table.tsx`).
+  const nativeTableSticky = useMemo(() => ({ source: nativeSticky, inset: 0 }), [nativeSticky]);
   const detailsScroll = useMemo(() => (report ? {
     ...scroller.props,
     onScroll(event: NativeSyntheticEvent<NativeScrollEvent>) {
@@ -861,24 +927,88 @@ export function HoverPreviewBody({ children, streaming = false, follow }: {
       }
     },
     onLayout(event: LayoutChangeEvent) {
+      const height = event.nativeEvent.layout.height;
       scroller.props.onLayout(event);
-      report.laidOut(event.nativeEvent.layout.height);
+      report.laidOut(height);
+      nativeSticky.laidOut(height);
     },
     onContentSizeChange(width: number, height: number) {
       scroller.props.onContentSizeChange(width, height);
       report.contentSized(height);
       pinch.contentSized(height);
+      nativeSticky.changed();
     },
-  } : scroller.props), [report, scroller.props, pinch.contentSized]);
+  } : scroller.props), [report, scroller.props, pinch.contentSized, nativeSticky]);
+  // The offset reaches a pinned row on the native driver; the reports still run in JS.
+  const detailsOnScroll = useMemo(() => Animated.event(
+    [{ nativeEvent: { contentOffset: { y: nativeSticky.scrollY } } }],
+    { useNativeDriver: true, listener: (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+      const offset = event.nativeEvent.contentOffset.y;
+      detailsScroll.onScroll(event);
+      noteOffset(offset);
+    } },
+  ), [nativeSticky, detailsScroll.onScroll, noteOffset]);
+  // The toolbar's text size buttons (`zoom-controls.ts`).
+  usePublishZoomControls(zoom ? shell?.zoomControls : undefined, pinch);
   const webBody = useRef<View>(null);
+  useLayoutEffect(() => {
+    if (!scrollToTopRef) return;
+    scrollToTopRef.current = (y = 0) => {
+      if (Platform.OS === "web") {
+        const node = webBody.current as unknown as HTMLElement | null;
+        if (node) node.scrollTop = y;
+      } else scroller.ref.current?.scrollTo({ y, animated: false });
+    };
+    return () => { scrollToTopRef.current = null; };
+  }, [scrollToTopRef, scroller.ref]);
+  const selectionScope = useContext(SelectionTranslationContext);
+  const scopeData = Platform.OS === "web" ? selectionScopeDataSet(selectionScope) : null;
+  const bindWebBody = useCallback((node: View | null) => {
+    webBody.current = node;
+    if (!node || !selectionScope) return;
+    bindSelectionScopeElement(node, selectionScope);
+    return () => {
+      if (webBody.current === node) webBody.current = null;
+      bindSelectionScopeElement(node, null);
+    };
+  }, [selectionScope]);
+  const [moreBelow, setMoreBelow] = useState(false);
+  const [webSticky] = useState(() => createWebStickySource(() => webBody.current as unknown as HTMLElement | null));
+  useEffect(() => (details && Platform.OS === "web" ? webSticky.bind() : undefined), [details, webSticky]);
+  useEffect(() => (details && Platform.OS === "web" ? webSticky.subscribe(() => noteOffset(webSticky.offset())) : undefined),
+    [details, webSticky, noteOffset]);
+  useLayoutEffect(() => {
+    if (!details || !shell || shell.form === "side" || fillContent) return;
+    if (Platform.OS !== "web") {
+      const update = () => {
+        const { offset, content, viewport } = scroller.metrics.current;
+        setMoreBelow(viewport > 0 && content - viewport - offset > 1);
+      };
+      update();
+      return scroller.viewport.subscribe(update);
+    }
+    const node = webBody.current as unknown as HTMLElement | null;
+    if (!node) return;
+    const update = () => setMoreBelow(node.scrollHeight - node.clientHeight - node.scrollTop > 1);
+    const Observer = node.ownerDocument?.defaultView?.ResizeObserver;
+    const observer = Observer ? new Observer(update) : null;
+    observer?.observe(node);
+    if (node.firstElementChild) observer?.observe(node.firstElementChild);
+    update();
+    const unsubscribe = webSticky.subscribe(update);
+    return () => { unsubscribe(); observer?.disconnect(); };
+  }, [details, shell?.form, fillContent, webSticky, scroller.metrics, scroller.viewport, children]);
   const tail = useStreamingTail(streaming, webBody, band, behind.onChange);
-  useWebScrollMemory(webBody, memoryKey, remembered, streaming, tail.pinned);
+  useWebScrollMemory(webBody, memoryKey, remembered, streaming, tail.pinned, !details && onBodyScrolled ? noteOffset : undefined);
   // Lines keep their length; the body scrolls sideways, with a track under it
   // only while it is wider than the panel. The track keeps clear of the last
   // line's descenders, sits down near the panel's bottom edge, and is up only
   // while the reader scrolls: a long body must be read to its end before the
   // track would otherwise come into view.
-  const content = wrap && !wrap.on ? (
+  // One column in either wrap, so turning it does not mount the steps again.
+  const content = details && stickySteps && wrap && Platform.OS === "web" ? (
+    <View style={wrap.on ? styles.stepsColumn : styles.stepsUnwrapped}>{children}</View>
+  ) : wrap && !wrap.on && !fillContent ? (
     <HScroll tokens={wrap.tokens} trackStyle={previewTrack()} contentContainerStyle={styles.unwrappedScroll}
       trackOnScroll scrollEnabled={!scroller.held}>
       <View style={[styles.unwrapped, Platform.OS !== "web" && styles.unwrappedNative]}>{children}</View>
@@ -892,28 +1022,39 @@ export function HoverPreviewBody({ children, streaming = false, follow }: {
     }} />
   ) : null;
   if (details) {
+    // Text sits 16 in on every form: on the drawer's content line, and in the
+    // side and floating panels as in the Tasks details sidebar.
+    const horizontalInset = fullBleed ? styles.fullBleed : shell?.form === "drawer" ? styles.drawerInset : styles.panelInset;
+    const fileInset = filePreview ? { paddingTop: fillContent ? 0 : space.sm } : null;
+    const rightPadding = rightInset === undefined ? undefined : { paddingRight: rightInset };
     // The drawer's and the floating panel's pull, on the body alone.
     const pan = shell && shell.form !== "side" ? report?.panHandlers() : undefined;
     return (
       <View testID="details-body" ref={pinch.body} collapsable={false} {...pan} {...pinch.handlers} style={styles.detailsBody}>
         {Platform.OS !== "web" ? (
-          <ScrollView ref={scroller.ref} testID="hover-preview-body" style={[styles.pressBody, styles.pressBodyFill]} contentContainerStyle={styles.pressBodyContent}
-            scrollEnabled={!scroller.held && !(pulls && bodyTop)} scrollEventThrottle={16} {...detailsScroll}
+          <Animated.ScrollView ref={scroller.ref} testID="hover-preview-body" style={[styles.pressBody, styles.pressBodyFill]} contentContainerStyle={[styles.pressBodyContent, horizontalInset, fileInset, rightPadding, fillContent && styles.fillContent]}
+            scrollEnabled={!scroller.held && !(pulls && bodyTop)} scrollEventThrottle={16} {...detailsScroll} onScroll={detailsOnScroll}
             bounces={!(pulls && bodyTop)} disableScrollViewPanResponder={pulls && bodyTop}>
             <PreviewScrollerContext.Provider value={scroller.value}>
               <PreviewViewportContext.Provider value={scroller.viewport}>
                 {/* At rest after the slide-in, only the text that came or changed while sliding mounts again. */}
                 <ProseRedrawContext.Provider value={report ?? null}>
-                  <ProseSelectionContext.Provider key={redrawKey} value>{content}</ProseSelectionContext.Provider>
+                  <DetailsStickySourceContext.Provider value={nativeSticky}>
+                    <ScrollStickyContext.Provider value={nativeTableSticky}>
+                      <ProseSelectionContext.Provider key={redrawKey} value>{content}</ProseSelectionContext.Provider>
+                    </ScrollStickyContext.Provider>
+                  </DetailsStickySourceContext.Provider>
                 </ProseRedrawContext.Provider>
               </PreviewViewportContext.Provider>
             </PreviewScrollerContext.Provider>
-          </ScrollView>
+          </Animated.ScrollView>
         ) : (
-          <View ref={webBody} testID="hover-preview-body" style={[styles.body, styles.bodyFill, styles.detailsScroll]}>
-            {content}
+          <View ref={scopeData ? bindWebBody : webBody} {...(scopeData ? surfaceProps(selectionSurface, { dataSet: scopeData } as never) : {})} testID="hover-preview-body" style={[styles.body, styles.bodyFill, styles.detailsScroll, filePreview ? styles.sideScroll : shell?.form === "side" && (fullBleed ? styles.sideScroll : styles.sideScrollInset), fileInset, horizontalInset, rightPadding]}>
+            <DetailsStickySourceContext.Provider value={webSticky}>{content}</DetailsStickySourceContext.Provider>
+            {wrap && <DetailsSelectionMenu key={memoryKey} body={webBody} tokens={wrap.tokens} />}
           </View>
         )}
+        {!fillContent && moreBelow && <BottomFade />}
         {pill}
         {zoom && pinch.badge !== null && wrap ? (
           <ZoomBadge size={pinch.badge} tokens={wrap.tokens}
@@ -927,7 +1068,7 @@ export function HoverPreviewBody({ children, streaming = false, follow }: {
     // The panel's height is capped; the body scrolls inside it. Its text takes
     // a long press as the start of a selection, with a cursor and handles.
     return (
-      <ScrollView ref={scroller.ref} testID="hover-preview-body" style={[styles.pressBody, fill && styles.pressBodyFill]} contentContainerStyle={styles.pressBodyContent}
+      <ScrollView ref={scroller.ref} testID="hover-preview-body" style={[styles.pressBody, fill && styles.pressBodyFill]} contentContainerStyle={[styles.pressBodyContent, fillContent && styles.fillContent]}
         scrollEnabled={!scroller.held} scrollEventThrottle={16} {...scroller.props}>
         <PreviewScrollerContext.Provider value={scroller.value}>
           <PreviewViewportContext.Provider value={scroller.viewport}>
@@ -938,10 +1079,20 @@ export function HoverPreviewBody({ children, streaming = false, follow }: {
     );
   }
   return (
-    <View ref={webBody} testID="hover-preview-body" style={[styles.body, fill && styles.bodyFill]}>
+    <View ref={scopeData ? bindWebBody : webBody} {...(scopeData ? surfaceProps(selectionSurface, { dataSet: scopeData } as never) : {})} testID="hover-preview-body" style={[styles.body, styles.hoverBody, fill && styles.bodyFill]}>
       {content}
     </View>
   );
+}
+
+function DetailsSelectionMenu({ body, tokens }: { body: React.RefObject<View | null>; tokens: ExtendedThemeTokens }) {
+  const [menu, close] = useBlockContextMenu(body, (point) => {
+    const element = body.current as unknown as HTMLElement | null;
+    return element && selectionMenuTarget(point, { body: element, tokens });
+  });
+  if (!menu) return null;
+  return <ReplyBlockMenu point={menu.point} selection={menu.data} plainText="" markdown="" directives={false}
+    translation={null} element={null} tokens={tokens} onClose={close} />;
 }
 
 /**
@@ -1041,7 +1192,7 @@ function useBehindLatest(enabled: boolean, lineHeight: number) {
 }
 
 /**
- * The web body's offset, kept under `memoryKey` while the preview is open.
+ * The web body's offset, reported to its header and kept under `memoryKey` while the preview is open.
  * A body that takes over a remounted row's preview starts where that one was,
  * or on the newest output if it was there. While streaming, the follow knows
  * that better than the offset, which trails the tail during a glide.
@@ -1052,6 +1203,7 @@ function useWebScrollMemory(
   remembered: PreviewMemory | null,
   streaming: boolean,
   following: RefObject<boolean>,
+  onOffset?: (offset: number) => void,
 ) {
   const key = useRef(memoryKey);
   key.current = memoryKey;
@@ -1070,16 +1222,18 @@ function useWebScrollMemory(
       frame = view?.requestAnimationFrame?.(place) ?? 0;
     }
     const onScroll = () => {
+      onOffset?.(node.scrollTop);
       if (!key.current) return;
       const tail = live.current ? following.current : previewFollowsTail(node.scrollTop, node.clientHeight, node.scrollHeight);
       rememberPreview(key.current, { offset: node.scrollTop, tail });
     };
     node.addEventListener("scroll", onScroll, { passive: true });
+    onOffset?.(node.scrollTop);
     return () => {
       node.removeEventListener("scroll", onScroll);
       if (frame) view?.cancelAnimationFrame?.(frame);
     };
-  }, [ref, remembered, following]);
+  }, [ref, remembered, following, onOffset]);
 }
 
 /**
@@ -1199,14 +1353,14 @@ function usePreviewScroller(
   const resume = useCallback(() => {
     tail.resume(state.current.viewport, state.current.content, still.current);
   }, [tail]);
-  return { ref, held, value, props, resume, viewport };
+  return { ref, held, value, props, resume, viewport, metrics: state };
 }
 
 const styles = StyleSheet.create({
   panel: { padding: 0, borderWidth: 1, borderRadius: radiusV2.overlay },
-  // In the page, not on the layer: clipped to its corners, with no shadow to float on.
-  sample: { overflow: "hidden", boxShadow: "none" } as ViewStyle,
-  toolbar: { flexDirection: "row", alignItems: "center", gap: space.xs },
+  // In the page, not on the layer: clipped to its corners, with no shadow to float on (`panelLook`).
+  sample: { overflow: "hidden" } as ViewStyle,
+  toolbar: { flexDirection: "row", alignItems: "center", gap: PREVIEW_HEADER.gap },
   // The title and the empty stretches drag; buttons set their own pointer cursor.
   grab: { cursor: "grab", touchAction: "none" } as unknown as ViewStyle,
   // Equal flexible sides keep the centre slot in the middle of the panel.
@@ -1222,14 +1376,14 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     overflowY: "auto",
     overscrollBehavior: "contain",
-    marginTop: space.md,
-    paddingHorizontal: space.md,
-    paddingBottom: space.md,
+    paddingHorizontal: PREVIEW_HEADER.bodyInset,
+    paddingBottom: PREVIEW_HEADER.bodyInset,
     gap: space.sm,
   } as ViewStyle,
   // A maximized panel has a fixed height. The body fills it, so a picture can
   // grow with the window; text still scrolls inside the same box.
   bodyFill: { flexGrow: 1 },
+  hoverBody: { paddingTop: PREVIEW_HEADER.bodyInset },
   backdrop: { backgroundColor: "rgba(0, 0, 0, 0.2)" },
   stage: {
     flex: 1,
@@ -1246,11 +1400,22 @@ const styles = StyleSheet.create({
   // Grow into a panel of set height, but from the content's own height: a drawer
   // at its fit detent sizes itself to its content, which a 0 basis would collapse.
   detailsBody: { flexGrow: 1, flexShrink: 1, minHeight: 0, position: "relative" },
-  detailsScroll: { flexGrow: 1, flexShrink: 1, minHeight: 0 },
+  detailsScroll: { flexGrow: 1, flexShrink: 1, minHeight: 0, marginTop: PREVIEW_HEADER.bodyInset },
+  sideScroll: { marginTop: 0 },
+  // Text starts a little below the toolbar, and that room scrolls away under its edge.
+  sideScrollInset: { marginTop: 0, paddingTop: space.sm },
   pressBodyFill: { flexGrow: 1, minHeight: 0 },
   pressBodyContent: { padding: space.md, gap: space.sm },
+  // A scroller's content keeps its own height; this lets a flex child reach the scroller's foot.
+  fillContent: { flexGrow: 1 },
+  fullBleed: { paddingHorizontal: 0 },
+  drawerInset: { paddingHorizontal: SHEET_EDGE },
+  panelInset: { paddingHorizontal: space.lg },
   unwrappedScroll: { flexGrow: 1 },
   unwrapped: { flexGrow: 1, gap: space.sm },
+  stepsColumn: { gap: space.sm },
+  // As wide as its widest line, and no narrower than the body: the body scrolls sideways.
+  stepsUnwrapped: { gap: space.sm, width: "max-content", minWidth: "100%" } as unknown as ViewStyle,
   // On a phone a text is one layer, and a layer wider than the GPU's largest
   // texture (16384px, 5461pt at 3x) draws nothing: a minified JSON line
   // left the whole output blank. Lines past this width wrap here instead.
@@ -1259,9 +1424,8 @@ const styles = StyleSheet.create({
   header: {
     flexShrink: 0,
     zIndex: 1,
-    paddingHorizontal: space.md,
-    paddingTop: space.sm,
-    paddingBottom: space.sm,
-    borderBottomWidth: 1,
+    paddingHorizontal: PREVIEW_HEADER.paddingX,
+    paddingVertical: PREVIEW_HEADER.paddingY,
+    borderBottomWidth: PREVIEW_HEADER.border,
   },
 });

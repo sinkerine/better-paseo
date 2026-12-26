@@ -12,13 +12,18 @@ import {
   useReadControl,
   stopDialogText,
   useStopControl,
+  useSubagentArchiveControl,
   useUnarchiveControl,
   useArchiveControl,
+  useUnreadControl,
   type ArchiveControl,
   type ReadControl,
   type StopControl,
+  type SubagentArchiveControl,
   type UnarchiveControl,
+  type UnreadControl,
 } from "../../client/tasks/actions";
+import { readKey } from "../../client/tasks/model";
 import type { TaskCard, TaskPermission, TaskPermissionAction } from "../../client/tasks/model";
 import { stopTargets } from "../../client/tasks/actions/stop-targets";
 import { createFakePaseo, makeAgent } from "./helpers/fake-paseo";
@@ -28,6 +33,11 @@ const mocks = vi.hoisted(() => ({
   stop: vi.fn(),
   stopped: vi.fn(),
   unarchive: vi.fn(),
+  subagentRead: vi.fn(),
+  subagentUnread: vi.fn(),
+  subagentArchive: vi.fn(),
+  subagentUnarchive: vi.fn(),
+  unread: vi.fn(),
   read: vi.fn(),
   toastError: vi.fn(),
   language: vi.fn((): "en" | "zh" => "en"),
@@ -43,11 +53,16 @@ vi.mock("@getpaseo/plugin/client", () => ({
   usePaseo: () => mocks.paseo,
   useRpc(contract: { name: string }) {
     if (contract.name === "tasks.unarchive") return mocks.unarchive;
+    if (contract.name === "tasks.read-subagent") return mocks.subagentRead;
+    if (contract.name === "tasks.unread-subagent") return mocks.subagentUnread;
+    if (contract.name === "tasks.archive-subagent") return mocks.subagentArchive;
+    if (contract.name === "tasks.unarchive-subagent") return mocks.subagentUnarchive;
+    if (contract.name === "tasks.unread") return mocks.unread;
     if (contract.name === "tasks.read") return mocks.read;
     return contract.name === "tasks.capabilities" ? mocks.capabilities : contract.name === "tasks.stopped" ? mocks.stopped : mocks.stop;
   },
 }));
-vi.mock("@getpaseo/plugin/client/react-native", () => ({
+vi.mock("@getpaseo/plugin/client/ui", () => ({
   useToast: () => ({ error: mocks.toastError, show: vi.fn() }),
 }));
 vi.mock("../../client/tasks/i18n", () => ({ useTasksLanguage: mocks.language }));
@@ -869,9 +884,10 @@ describe("Tasks archive control", () => {
     renderer = null;
   });
 
-  async function mountArchive(archive: () => Promise<{ archivedAt: string }>) {
-    const ref = vi.fn(() => ({ archive }));
-    const paseo = { agents: { ref } } as unknown as Parameters<typeof useArchiveControl>[0]["paseo"];
+  async function mountArchive(archive: () => Promise<{ archivedAt: string }>, detach = vi.fn().mockResolvedValue(undefined)) {
+    const ref = vi.fn((_id: string) => ({ archive, detach }));
+    const list = vi.fn().mockResolvedValue({ entries: [{ agent: { id: "child", labels: { "paseo.parent-agent-id": "parent" } } }], pageInfo: { hasMore: false, nextCursor: null } });
+    const paseo = { agents: { ref, list } } as unknown as Parameters<typeof useArchiveControl>[0]["paseo"];
     let control: ArchiveControl | null = null;
     function Probe() {
       control = useArchiveControl({ paseo });
@@ -904,6 +920,123 @@ describe("Tasks archive control", () => {
     expect(mocks.toastError).not.toHaveBeenCalled();
   });
 
+  it("archives on the daemon taken when the task was pressed", async () => {
+    const archive = vi.fn().mockResolvedValue({ archivedAt: "now" });
+    const { control, ref } = await mountArchive(archive);
+    const owner = { agents: { ref: vi.fn((_id: string) => ({ archive })) } } as unknown as Parameters<typeof useArchiveControl>[0]["paseo"];
+    await act(async () => {
+      control().press("done-1", undefined, owner);
+      for (let index = 0; index < 4; index += 1) await Promise.resolve();
+    });
+    expect(owner.agents.ref).toHaveBeenCalledWith("done-1");
+    expect(ref).not.toHaveBeenCalled();
+  });
+
+  it("archives through the board on screen, not one a render has yet to commit", async () => {
+    const archive = vi.fn().mockResolvedValue({ archivedAt: "now" });
+    const onScreen = { agents: { ref: vi.fn((_id: string) => ({ archive })) } } as unknown as Parameters<typeof useArchiveControl>[0]["paseo"];
+    const pendingBoard = { agents: { ref: vi.fn((_id: string) => ({ archive })) } } as unknown as Parameters<typeof useArchiveControl>[0]["paseo"];
+    let control: ArchiveControl | null = null;
+    const never = new Promise<never>(() => {});
+    function Suspends(): null {
+      throw never;
+    }
+    function Probe(props: { paseo: typeof onScreen; suspend: boolean }) {
+      control = useArchiveControl({ paseo: props.paseo });
+      return props.suspend ? React.createElement(Suspends) : null;
+    }
+    const tree = (paseo: typeof onScreen, suspend: boolean) => React.createElement(React.Suspense, { fallback: null }, React.createElement(Probe, { paseo, suspend }));
+    await act(async () => {
+      renderer = TestRenderer.create(tree(onScreen, false), { unstable_isConcurrent: true } as never);
+    });
+    // The board switches API in a transition that suspends: React keeps the screen as it was and never commits the new render.
+    await act(async () => {
+      React.startTransition(() => renderer!.update(tree(pendingBoard, true)));
+    });
+    await act(async () => {
+      control!.press("done-1");
+      for (let index = 0; index < 4; index += 1) await Promise.resolve();
+    });
+    expect(onScreen.agents.ref).toHaveBeenCalledWith("done-1");
+    expect(pendingBoard.agents.ref).not.toHaveBeenCalled();
+  });
+
+  it("detaches children before archiving only the parent on the existing host", async () => {
+    const archive = vi.fn().mockResolvedValue({ archivedAt: "now" });
+    const detach = vi.fn().mockResolvedValue(undefined);
+    const { control, ref } = await mountArchive(archive, detach);
+    await act(async () => { control().press("parent", "self"); for (let i = 0; i < 10; i++) await Promise.resolve(); });
+    expect(ref.mock.calls.map(([id]) => id)).toEqual(["child", "parent"]);
+    expect(detach).toHaveBeenCalledTimes(1);
+    expect(archive).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports partial completion if the parent archive fails after detaching a child", async () => {
+    const archive = vi.fn().mockRejectedValue(new Error("socket closed"));
+    const detach = vi.fn().mockResolvedValue(undefined);
+    const { control } = await mountArchive(archive, detach);
+    await act(async () => { control().press("parent", "self"); for (let i = 0; i < 12; i++) await Promise.resolve(); });
+    expect(mocks.toastError).toHaveBeenLastCalledWith(expect.stringContaining("Detached 1 and archived 0"));
+    expect(control().pending("parent")).toBe(false);
+  });
+
+  it("asks before archiving all subtasks", async () => {
+    const archive = vi.fn().mockResolvedValue({ archivedAt: "now" });
+    mocks.platform.OS = "ios";
+    mocks.alert.mockReset();
+    const { control, ref } = await mountArchive(archive);
+    await act(async () => control().press("parent", "tree"));
+    expect(archive).not.toHaveBeenCalled();
+    expect(mocks.alert).toHaveBeenCalledWith(expect.any(String), expect.stringContaining("interrupted"), expect.any(Array));
+    const buttons = mocks.alert.mock.calls[0]![2] as { onPress?: () => void }[];
+    await act(async () => { buttons[1]!.onPress?.(); for (let i = 0; i < 10; i++) await Promise.resolve(); });
+    expect(ref.mock.calls.map(([id]) => id)).toEqual(["child", "parent"]);
+    expect(archive).toHaveBeenCalledTimes(2);
+    mocks.platform.OS = "web";
+  });
+
+  it("archives nothing once confirmed if the task pressed is no longer the one under its id", async () => {
+    const archive = vi.fn().mockResolvedValue({ archivedAt: "now" });
+    mocks.platform.OS = "ios";
+    mocks.alert.mockReset();
+    try {
+      const { control, ref } = await mountArchive(archive);
+      let still = true;
+      await act(async () => control().press("parent", "tree", undefined, () => still));
+      // Another host's task under the id shows while the confirmation is open.
+      still = false;
+      const buttons = mocks.alert.mock.calls[0]![2] as { onPress?: () => void }[];
+      await act(async () => { buttons[1]!.onPress?.(); for (let i = 0; i < 10; i++) await Promise.resolve(); });
+      expect(ref).not.toHaveBeenCalled();
+      expect(archive).not.toHaveBeenCalled();
+      expect(control().pending("parent")).toBe(false);
+    } finally {
+      mocks.platform.OS = "web";
+    }
+  });
+
+  it("lets another host's task under the same id archive while one host's archive is under way", async () => {
+    let finish!: () => void;
+    const slow = vi.fn(() => new Promise<{ archivedAt: string }>((resolve) => { finish = () => resolve({ archivedAt: "now" }); }));
+    const quick = vi.fn().mockResolvedValue({ archivedAt: "now" });
+    const { control } = await mountArchive(quick);
+    const studio = { agents: { ref: vi.fn((_id: string) => ({ archive: slow })) } } as unknown as Parameters<typeof useArchiveControl>[0]["paseo"];
+    const own = { agents: { ref: vi.fn((_id: string) => ({ archive: quick })) } } as unknown as Parameters<typeof useArchiveControl>[0]["paseo"];
+    await act(async () => { control().press("x", undefined, studio); for (let i = 0; i < 4; i++) await Promise.resolve(); });
+    expect(slow).toHaveBeenCalledTimes(1);
+    // Only that daemon's task under the id is busy: another host's shows its archive as available.
+    expect(control().pending("x", studio)).toBe(true);
+    expect(control().pending("x", own)).toBe(false);
+    expect(control().pending("x")).toBe(true);
+    // The same daemon's task again: held while its archive is under way.
+    await act(async () => { control().press("x", undefined, studio); for (let i = 0; i < 4; i++) await Promise.resolve(); });
+    expect(slow).toHaveBeenCalledTimes(1);
+    await act(async () => { control().press("x", undefined, own); for (let i = 0; i < 4; i++) await Promise.resolve(); });
+    expect(quick).toHaveBeenCalledTimes(1);
+    await act(async () => { finish(); for (let i = 0; i < 4; i++) await Promise.resolve(); });
+    expect(control().pending("x")).toBe(false);
+  });
+
   it("toasts a failed archive", async () => {
     mocks.language.mockReturnValue("zh");
     const { control } = await mountArchive(() => Promise.reject(new Error("socket closed")));
@@ -923,11 +1056,11 @@ describe("Tasks read control", () => {
   const onRead = vi.fn();
 
   function ReadProbe() {
-    control = useReadControl({ isReadable: (agentId) => readable.has(agentId), onRead });
+    control = useReadControl({ isReadable: (task) => readable.has(readKey(task)), onRead });
     return React.createElement("probe");
   }
 
-  const card = (id: string, isReadable = true) => ({ id, readable: isReadable }) as unknown as TaskCard;
+  const card = (id: string, isReadable = true) => ({ id, readable: isReadable, children: [] }) as unknown as TaskCard;
   const current = () => {
     if (!control) throw new Error("Read control did not render");
     return control;
@@ -967,6 +1100,43 @@ describe("Tasks read control", () => {
     expect(mocks.read).not.toHaveBeenCalled();
   });
 
+  it("tracks pending reads by parent and failure occurrence even when child IDs repeat", async () => {
+    mocks.subagentRead.mockClear().mockResolvedValue({ ok: true, error: null });
+    const failed = (parent: string, updatedAt: string) => ({ ...card("a"), subagent: { subtitle: null },
+      parent: { id: parent }, timing: { updatedAt } } as TaskCard);
+    const first = failed("first", "2026-10-22T09:20:00.000Z");
+    const other = failed("other", first.timing.updatedAt);
+    const retry = failed("first", "2026-10-22T09:21:00.000Z");
+    readable.add(readKey(other));
+    await mount();
+    await act(async () => {
+      current().press(first);
+      current().press(first);
+      current().press(other);
+      current().press(retry);
+    });
+    expect(mocks.subagentRead).toHaveBeenCalledTimes(3);
+    expect(current().pending(readKey(first))).toBe(false);
+    expect(current().pending(readKey(other))).toBe(true);
+    expect(current().pending(readKey(retry))).toBe(false);
+  });
+
+  it("routes a provider read separately and includes only visible failures on a parent read", async () => {
+    mocks.subagentRead.mockResolvedValue({ ok: true, error: null });
+    await mount();
+    const timing = { updatedAt: new Date().toISOString() };
+    const child = { ...card("a"), subagent: { subtitle: null }, parent: { id: "parent" }, timing } as TaskCard;
+    await act(async () => current().press(child));
+    expect(mocks.subagentRead).toHaveBeenCalledWith({ parentAgentId: "parent", id: "a", updatedAt: timing.updatedAt });
+    expect(mocks.read).not.toHaveBeenCalled();
+    await act(async () => current().press({ ...card("parent"), children: [
+      { id: "b", kind: "provider", status: "failed", lane: "review", timing },
+      { id: "c", kind: "provider", lane: "running", timing },
+      { id: "agent", lane: "review", timing },
+    ] } as TaskCard));
+    expect(mocks.read).toHaveBeenCalledWith({ agentIds: ["parent"], failures: [{ id: "b", updatedAt: timing.updatedAt }] });
+  });
+
   it("stays pending until the card leaves review, then is done without a toast", async () => {
     readable.add("agent-a");
     await mount();
@@ -976,7 +1146,7 @@ describe("Tasks read control", () => {
       current().press(card("agent-a"));
       await flush();
     });
-    expect(mocks.read).toHaveBeenCalledWith({ agentIds: ["agent-a"] });
+    expect(mocks.read).toHaveBeenCalledWith({ agentIds: ["agent-a"], failures: [] });
     // The board reads the marks again, so a failure the attention does not carry moves too.
     expect(onRead).toHaveBeenCalledWith("agent-a");
     expect(current().pending("agent-a")).toBe(true);
@@ -1028,5 +1198,89 @@ describe("Tasks read control", () => {
     });
     expect(mocks.toastError).toHaveBeenLastCalledWith("标为已读失败：socket closed");
     expect(current().pending("agent-a")).toBe(false);
+  });
+});
+
+describe("provider subagent unread and archive controls", () => {
+  let renderer: ReactTestRenderer | null = null;
+  let unreadControl: UnreadControl;
+  let archiveControl: SubagentArchiveControl;
+  const onUnread = vi.fn();
+  const onChange = vi.fn();
+  const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+  function Harness() {
+    unreadControl = useUnreadControl({ onUnread });
+    archiveControl = useSubagentArchiveControl({ onChange });
+    return null;
+  }
+
+  beforeEach(() => {
+    mocks.subagentUnread.mockReset().mockResolvedValue({ ok: true, error: null });
+    mocks.subagentArchive.mockReset().mockResolvedValue({ ok: true, error: null });
+    mocks.subagentUnarchive.mockReset().mockResolvedValue({ ok: true, error: null });
+    mocks.unread.mockReset().mockResolvedValue({ ok: true, error: null });
+    mocks.toastError.mockReset();
+    mocks.language.mockReturnValue("en");
+    onUnread.mockReset();
+    onChange.mockReset();
+  });
+
+  afterEach(() => {
+    if (renderer) act(() => renderer!.unmount());
+    renderer = null;
+  });
+
+  it("routes provider subagent unread, archive, and unarchive to their plugin RPCs", async () => {
+    await act(async () => { renderer = TestRenderer.create(React.createElement(Harness)); });
+    const timing = { updatedAt: "2026-10-22T09:18:55.000Z" };
+    const sub = { id: "sub-1", lane: "done", status: "done", subagent: { subtitle: null }, parent: { id: "parent-1" }, timing } as TaskCard;
+
+    await act(async () => { unreadControl.press(sub); await flush(); });
+    expect(mocks.subagentUnread).toHaveBeenCalledWith({ parentAgentId: "parent-1", id: "sub-1", updatedAt: timing.updatedAt });
+    expect(mocks.unread).not.toHaveBeenCalled();
+    expect(onUnread).toHaveBeenCalledWith("sub-1");
+
+    await act(async () => { archiveControl.archive(sub); await flush(); });
+    expect(mocks.subagentArchive).toHaveBeenCalledWith({ parentAgentId: "parent-1", id: "sub-1", updatedAt: timing.updatedAt });
+    expect(onChange).toHaveBeenCalledTimes(1);
+
+    const archived = { ...sub, lane: "archived", status: "archived", archived: "agent" } as TaskCard;
+    await act(async () => { archiveControl.unarchive(archived); await flush(); });
+    expect(mocks.subagentUnarchive).toHaveBeenCalledWith({ parentAgentId: "parent-1", id: "sub-1", updatedAt: timing.updatedAt });
+    expect(onChange).toHaveBeenCalledTimes(2);
+  });
+
+  it("blocks overlapping unread and archive on the same subagent occurrence and holds pending until marks refresh", async () => {
+    let releaseArchive!: (value: { ok: boolean; error: string | null }) => void;
+    let releaseRefresh!: (ok: boolean) => void;
+    mocks.subagentArchive.mockImplementationOnce(() => new Promise((resolve) => { releaseArchive = resolve; }));
+    onChange.mockImplementationOnce(() => new Promise<boolean>((resolve) => { releaseRefresh = resolve; }));
+    function BusyHarness() {
+      const isBusy = (key: string) => unreadControl?.pending(key) || archiveControl?.pending(key);
+      unreadControl = useUnreadControl({ onUnread, isBusy });
+      archiveControl = useSubagentArchiveControl({ onChange, isBusy });
+      return null;
+    }
+    await act(async () => { renderer = TestRenderer.create(React.createElement(BusyHarness)); });
+    const sub = { id: "sub-1", lane: "done", status: "done", subagent: { subtitle: null }, parent: { id: "parent-1" }, timing: { updatedAt: "2026-10-22T09:18:55.000Z" } } as TaskCard;
+    const key = readKey(sub);
+
+    await act(async () => {
+      archiveControl.archive(sub);
+      unreadControl.press(sub);
+    });
+    expect(mocks.subagentArchive).toHaveBeenCalledTimes(1);
+    expect(mocks.subagentUnread).not.toHaveBeenCalled();
+    expect(archiveControl.pending(key)).toBe(true);
+
+    // Pending stays true while marks refresh is still in flight.
+    await act(async () => { releaseArchive({ ok: true, error: null }); await flush(); });
+    expect(archiveControl.pending(key)).toBe(true);
+
+    // Refresh failure surfaces a toast and clears pending.
+    await act(async () => { releaseRefresh(false); await flush(); });
+    expect(archiveControl.pending(key)).toBe(false);
+    expect(mocks.toastError).toHaveBeenCalledWith("Could not archive: Could not refresh marks.");
   });
 });

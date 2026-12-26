@@ -6,7 +6,7 @@ import "./helpers/quiet-renderer";
 const motion = vi.hoisted(() => ({ reduced: false }));
 vi.mock("../../client/ui/use-reduced-motion", () => ({ useReducedMotion: () => motion.reduced }));
 vi.mock("react-native", () => import("./helpers/rn-mock"));
-vi.mock("@getpaseo/plugin/client/react-native", async () => {
+vi.mock("@getpaseo/plugin/client/ui", async () => {
   const rn = await import("./helpers/rn-mock");
   const React = await import("react");
   return {
@@ -17,11 +17,14 @@ vi.mock("@getpaseo/plugin/client/react-native", async () => {
 });
 
 import { Dimensions, StyleSheet } from "react-native";
-import { CascadeMenu, MenuBoundsContext } from "../../client/tasks/board/menu";
-import { MENU, MENU_EDGE, MENU_FOCUS, filterMenuSections, layoutMenu, menuChrome, menuRowHeight, menuWidth, menuKeyReducer, panelMaxHeight, selectableItems, submenuPlacement, type MenuItem, type MenuSection } from "../../client/tasks/board/menu-model";
+import { CascadeMenu, MenuBoundsContext } from "../../client/ui/menu/cascade-menu";
+import { PointMenu } from "../../client/ui/menu/point-menu";
+import { MENU, MENU_EDGE, MENU_FOCUS, filterMenuSections, layoutMenu, menuChrome, menuRowHeight, menuSearchHeight, menuWidth, menuKeyReducer, panelMaxHeight, selectableItems, submenuPlacement, type MenuItem, type MenuSection } from "../../client/ui/menu/menu-model";
 import { SORT_GROUPS, SORT_ICONS, projectMenuSections, sortMenuSections } from "../../client/tasks/board/board-menus";
 import { SORT_KEYS, type BoardSort } from "../../client/tasks/board/sort";
 import { BOARD_STRINGS } from "../../client/tasks/board/strings";
+import { mix } from "../../client/components/theme-tokens";
+import { taskTokens } from "../../client/tasks/cards/tokens";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -154,13 +157,20 @@ describe("menu geometry and keys", () => {
       return { id, label: id, count: 0, on: false, group };
     };
     const projects = [
-      project("beautiful-chat", "/Users/luke/workspace/rrd/beautiful-chat"),
+      project("beautiful-chat", "/Users/alice/workspace/org/beautiful-chat"),
       project("srv", "/srv/app"),
-      project("deep", "/home/luke/workspace/clients/acme/services/billing"),
+      project("deep", "/Users/alice/workspace/clients/acme/services/billing"),
       project("none", null),
     ];
-    const [section] = projectMenuSections({ workspaceGroups: [], projects, agents: [], labels: [] }, BOARD_STRINGS.en, "host", () => {});
+    const [section] = projectMenuSections({ workspaceGroups: [], projects, agents: [], labels: [] }, BOARD_STRINGS.en, "host", () => {}, "/Users/alice");
     expect(section!.items.map((item) => item.detail)).toEqual(["~/workspace/…/beautiful-chat", "/srv/app", "~/workspace/…/billing", undefined]);
+  });
+
+  it("keeps the folder of a project only another host lists whole, not shortened with this machine's home", () => {
+    const group = { projectId: "shared", projectName: "shared", projectKey: null, projectIcon: null, projectPath: "/Users/alice/shared", projectPathForeign: true, items: [] };
+    const projects = [{ id: "shared", label: "shared", count: 0, on: false, group }];
+    const [section] = projectMenuSections({ workspaceGroups: [], projects, agents: [], labels: [] }, BOARD_STRINGS.en, "host", () => {}, "/Users/alice");
+    expect(section!.items.map((item) => item.detail)).toEqual(["/Users/alice/shared"]);
   });
 
   it("searches the label, the detail and the group title, every word, ignoring case", () => {
@@ -173,7 +183,7 @@ describe("menu geometry and keys", () => {
           { key: "fix", label: "fix/menu-search" },
         ],
       },
-      { key: "ide", title: "ideashell", items: [{ key: "ios", label: "ideashell_ios", detail: "~/workspace/…/ideashell_ios" }] },
+      { key: "ide", title: "acmeshell", items: [{ key: "ios", label: "acmeshell_ios", detail: "~/workspace/…/acmeshell_ios" }] },
     ];
     const keys = (query: string) => filterMenuSections(groups, query).map((section) => `${section.key}:${section.items.map((item) => item.key).join(",")}`);
     expect(keys("")).toEqual(["bc:main,fix", "ide:ios"]);
@@ -215,22 +225,21 @@ describe("menu geometry and keys", () => {
 });
 
 describe("menu chrome", () => {
-  it.each([
-    // Linear's #f1f1f1 on white, from the theme's foreground over its surface.
-    ["Paseo light", LIGHT, "#f1f1f2"],
-    ["Paseo dark", DARK, "#2a2d2c"],
-    ["sepia light", SEPIA, "#f0ebe1"],
-  ] as const)("follows the %s theme", (_name, colors, hover) => {
+  it.each([LIGHT, DARK, SEPIA])("follows the theme's own colours (%#)", (colors) => {
     const chrome = menuChrome(theme(colors));
     expect(chrome.background).toBe(colors.surface0);
     expect(chrome.border).toBe(colors.border);
-    expect(chrome.hover).toBe(hover);
-    expect(chrome.shadow).toContain("24px");
+    // Fills are the theme's foreground over its panel, a step stronger on dark.
+    const dark = colors === DARK;
+    expect(chrome.hover).toBe(mix(colors.surface0, colors.foreground, dark ? 0.07 : 0.05));
+    expect(chrome.pressed).toBe(mix(colors.surface0, colors.foreground, dark ? 0.1 : 0.08));
+    expect(chrome.dangerHover).toBe(mix(colors.surface0, taskTokens(theme(colors)).danger, dark ? 0.12 : 0.08));
+    expect(chrome.subtle).toBe(mix(colors.surface0, colors.foreground, dark ? 0.45 : 0.4));
   });
 
-  it("is softer on light than on dark", () => {
-    expect(menuChrome(theme(LIGHT)).shadow).toContain("0.08");
-    expect(menuChrome(theme(DARK)).shadow).toContain("0.45");
+  it("lifts the panel with a near and a far shadow, deeper on dark", () => {
+    expect(menuChrome(theme(LIGHT)).shadow).toBe("0px 2px 4px rgba(17, 17, 26, 0.04), 0px 10px 28px rgba(17, 17, 26, 0.1)");
+    expect(menuChrome(theme(DARK)).shadow).toBe("0px 2px 4px rgba(0, 0, 0, 0.3), 0px 12px 32px rgba(0, 0, 0, 0.5)");
   });
 });
 
@@ -241,6 +250,7 @@ describe("CascadeMenu", () => {
     act(() => renderer?.unmount());
     renderer = undefined;
     vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   const close = vi.fn();
@@ -253,7 +263,7 @@ describe("CascadeMenu", () => {
     });
   }
   const row = (label: string) =>
-    renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem" && textOf(node).startsWith(label))[0]!;
+    renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem") && textOf(node).startsWith(label))[0]!;
   const submenu = () => renderer!.root.findAll((node) => (node.type as unknown) === "View" && node.props.testID === "menu-submenu");
   const sections = (): MenuSection[] => [
     {
@@ -418,22 +428,41 @@ describe("CascadeMenu", () => {
     expect(StyleSheet.flatten(submenu()[0]!.props.style).left).toBe(280 - MENU.overlap);
   });
 
-  it("draws themed menu chrome with equal 10 pt top and side insets", () => {
+  it("draws themed menu chrome with equal 4 pt top and side insets", () => {
     for (const colors of [LIGHT, DARK, SEPIA]) {
       render(sections(), colors);
       const panel = renderer!.root.find((node) => (node.type as unknown) === "View" && node.props.testID === "menu-panel");
       expect(StyleSheet.flatten(panel.props.style)).toMatchObject({
-        borderRadius: 12,
+        borderRadius: 10,
         borderWidth: StyleSheet.hairlineWidth,
-        borderColor: colors.border,
+        borderColor: menuChrome(theme(colors)).edge,
         backgroundColor: colors.surface0,
-        paddingVertical: 10,
+        paddingVertical: 4,
         boxShadow: menuChrome(theme(colors)).shadow,
       });
-      expect(StyleSheet.flatten(row("Plain").props.style)).toMatchObject({ height: 32, marginHorizontal: 10, borderRadius: 6 });
+      expect(StyleSheet.flatten(row("Plain").props.style)).toMatchObject({ height: 30, marginHorizontal: 4, borderRadius: 6 });
       act(() => renderer!.unmount());
     }
     renderer = undefined;
+  });
+
+  it("draws its edge on web as a 0.5 px ring, since Chrome rounds a thinner border up to a whole pixel", () => {
+    vi.stubGlobal("__rnMockOS", "web");
+    try {
+      for (const colors of [LIGHT, DARK]) {
+        render(sections(), colors);
+        const panel = renderer!.root.find((node) => (node.type as unknown) === "View" && node.props.testID === "menu-panel");
+        const chrome = menuChrome(theme(colors));
+        expect(StyleSheet.flatten(panel.props.style)).toMatchObject({ borderWidth: 0, boxShadow: `0px 0px 0px 0.5px ${chrome.edge}, ${chrome.shadow}` });
+        act(() => renderer!.unmount());
+      }
+      renderer = undefined;
+      // A half line of dark Paseo's border on its panel vanishes: the edge is drawn toward the text colour.
+      expect(menuChrome(theme(DARK)).edge).toBe(mix(DARK.border, DARK.foreground, 0.2));
+      expect(menuChrome(theme(LIGHT)).edge).toBe(mix(LIGHT.border, LIGHT.foreground, 0.05));
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("parts its groups with a line one device pixel thin, on the web too, in a 1 pt box the layout counts", () => {
@@ -579,7 +608,9 @@ describe("CascadeMenu", () => {
       expect(textOf(row("Open"))).toBe("Open↵");
       expect(textOf(row("Filter"))).toBe("Filter3F");
       const shortcut = row("Filter").findAll((node) => (node.type as unknown) === "Text").at(-1)!;
-      expect(shortcut.props.style.color).toBe(colors.foregroundMuted);
+      // Quieter than the icons, in the label's own face.
+      expect(shortcut.props.style.color).toBe(menuChrome(theme(colors)).subtle);
+      expect(shortcut.props.style.fontFamily).toBeUndefined();
       expect(row("Filter").findAll((node) => (node.type as unknown) === "Icon").at(-1)!.props.name).toBe("ChevronRight");
     } finally {
       vi.unstubAllGlobals();
@@ -614,6 +645,42 @@ describe("CascadeMenu", () => {
       expect(submenu()).toHaveLength(1);
       press("w");
       expect(picked).toHaveBeenCalledTimes(2);
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("takes arrows, Enter and Escape from a focused message box when it owns the keys", () => {
+    const handlers: ((event: unknown) => void)[] = [];
+    vi.stubGlobal("document", {
+      addEventListener: (type: string, fn: (event: unknown) => void) => { if (type === "keydown") handlers.push(fn); },
+      removeEventListener() {},
+    });
+    vi.stubGlobal("__rnMockOS", "web");
+    close.mockClear();
+    picked.mockClear();
+    try {
+      act(() => {
+        renderer = TestRenderer.create(React.createElement(CascadeMenu, { sections: [{ key: "block", items: [
+          { key: "copy", label: "Copy", onSelect: vi.fn() },
+          { key: "quote", label: "Quote", onSelect: picked },
+        ] }], theme: theme(LIGHT), width: 240, top: 0, align: "left", ownsKeys: true, onClose: close }));
+      });
+      // The chat's composer keeps focus under a right-click menu.
+      const composer = { closest: () => ({}) };
+      const press = (key: string) => {
+        const event = { key, target: composer, preventDefault: vi.fn(), stopPropagation: vi.fn() };
+        act(() => handlers.forEach((handler) => handler(event)));
+        return event;
+      };
+      expect(press("ArrowDown").stopPropagation).toHaveBeenCalled();
+      press("ArrowDown");
+      press("Enter");
+      expect(picked).toHaveBeenCalledOnce();
+      close.mockClear();
+      const escape = press("Escape");
+      expect(escape.stopPropagation).toHaveBeenCalled();
       expect(close).toHaveBeenCalledOnce();
     } finally {
       vi.unstubAllGlobals();
@@ -779,7 +846,7 @@ describe("CascadeMenu", () => {
     const projects = (): MenuSection[] => [
       {
         key: "projects",
-        items: ["beautiful-chat", "ideashell-agent", "ideashell-ios", "html-video"].map((label) => ({ key: label, label, checked: false, keepOpen: true, onSelect: () => picked(label) })),
+        items: ["beautiful-chat", "acmeshell-agent", "acmeshell-ios", "html-video"].map((label) => ({ key: label, label, checked: false, keepOpen: true, onSelect: () => picked(label) })),
       },
     ];
     function renderSearch(sections: MenuSection[]) {
@@ -791,15 +858,15 @@ describe("CascadeMenu", () => {
     }
     const input = () => renderer!.root.find((node) => (node.type as unknown) === "TextInput");
     const type = (text: string) => act(() => input().props.onChangeText(text));
-    const rows = () => renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props.accessibilityRole === "menuitem").map(textOf);
+    const rows = () => renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && String(node.props.accessibilityRole).startsWith("menuitem")).map(textOf);
     const clearButton = () => renderer!.root.findAll((node) => (node.type as unknown) === "Pressable" && node.props.testID === "menu-search-clear");
 
     it("keeps the rows that match what is typed, says when none do, and its X empties it", () => {
       renderSearch(projects());
       expect(input().props.placeholder).toBe(labels.placeholder);
       expect(clearButton()).toHaveLength(0);
-      type("ideashell");
-      expect(rows()).toEqual(["ideashell-agent", "ideashell-ios"]);
+      type("acmeshell");
+      expect(rows()).toEqual(["acmeshell-agent", "acmeshell-ios"]);
       type("zzz");
       expect(rows()).toEqual([labels.empty]);
       expect(clearButton()).toHaveLength(1);
@@ -807,6 +874,27 @@ describe("CascadeMenu", () => {
       expect(input().props.value).toBe("");
       expect(rows()).toHaveLength(4);
       expect(clearButton()).toHaveLength(0);
+    });
+
+    it.each(["web", "ios", "android"])("pins actions outside long lists and empty search results on %s", (os) => {
+      vi.stubGlobal("__rnMockOS", os);
+      const reset = vi.fn();
+      const footer = [{ key: "show", label: "Show all", checked: true }, { key: "reset", label: "Reset", keepOpen: true, onSelect: reset }];
+      const sections = [{ key: "all", items: Array.from({ length: 20 }, (_, at) => ({ key: String(at), label: `Row ${at}` })) }];
+      act(() => {
+        renderer = TestRenderer.create(React.createElement(CascadeMenu, { sections, footer, theme: theme(LIGHT), width: 280, top: 34, align: "left", onClose: close, search: labels }));
+      });
+      const panel = renderer!.root.findByProps({ testID: "menu-panel" });
+      const actions = panel.findByProps({ testID: "menu-footer" });
+      expect(actions.parent?.props.testID).toBe("menu-panel");
+      if (os !== "android") {
+        const list = panel.find((node) => (node.type as unknown) === "ScrollView");
+        expect(StyleSheet.flatten(list.props.style).maxHeight).toBe(MENU.maxHeight - menuSearchHeight() - MENU.rowHeight - MENU.padV * 2 - 1);
+      }
+      type("missing");
+      expect(rows()).toEqual([labels.empty, "Show all", "Reset"]);
+      act(() => row("Reset").props.onPress());
+      expect(reset).toHaveBeenCalledOnce();
     });
 
     it("holds the field above the rows' scroll, and counts it in the panel's height", () => {
@@ -841,7 +929,7 @@ describe("CascadeMenu", () => {
       try {
         act(() => {
           renderer = TestRenderer.create(
-            React.createElement(CascadeMenu, { sections: projects(), theme: theme(LIGHT), width: 300, top: 34, align: "left", onClose: close, search: labels }),
+            React.createElement(CascadeMenu, { sections: projects(), footer: [{ key: "show", label: "Show all", keepOpen: true, onSelect: () => picked("show") }], theme: theme(LIGHT), width: 300, top: 34, align: "left", onClose: close, search: labels }),
             { createNodeMock: (element) => ((element.type as unknown) === "TextInput" ? { focus } : {}) },
           );
         });
@@ -856,12 +944,53 @@ describe("CascadeMenu", () => {
         expect(picked).toHaveBeenCalledWith("html-video");
         expect(close).not.toHaveBeenCalled();
         expect(focus).toHaveBeenCalled();
+        type("missing");
+        press("Enter");
+        expect(picked).toHaveBeenCalledOnce();
+        press("ArrowDown");
+        press("Enter");
+        expect(picked).toHaveBeenLastCalledWith("show");
         expect(press("Escape").preventDefault).toHaveBeenCalled();
         expect(input().props.value).toBe("");
         expect(close).not.toHaveBeenCalled();
         press("Escape");
         expect(close).toHaveBeenCalledTimes(1);
       } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+  });
+
+  describe("PointMenu vertical clamping on short web windows", () => {
+    it("caps maxHeight and keeps top inside the viewport when clicking near edges or in short windows", () => {
+      vi.stubGlobal("__rnMockOS", "web");
+      vi.spyOn(Dimensions, "get").mockReturnValue({ width: 1200, height: 220, scale: 1, fontScale: 1 });
+      const items = Array.from({ length: 12 }, (_, index) => ({ key: `item-${index}`, label: `Item ${index}` }));
+      const close = vi.fn();
+      let renderer: TestRenderer.ReactTestRenderer | undefined;
+      try {
+        act(() => {
+          renderer = TestRenderer.create(
+            React.createElement(PointMenu, {
+              point: { x: 200, y: 180 },
+              sections: [{ key: "s", items }],
+              theme: theme(LIGHT),
+              width: 220,
+              closeLabel: "Close",
+              testID: "short-point-menu",
+              onClose: close,
+            }),
+          );
+        });
+        const menu = renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === "short-point-menu");
+        const style = StyleSheet.flatten(menu.props.style);
+        // point.y = 180, window.height = 220 -> roomBelow = 32, roomAbove = 172 -> opens upward, top >= MENU_EDGE - point.y (-172)
+        expect(Number(style.top)).toBeGreaterThanOrEqual(MENU_EDGE - 180);
+        expect(180 + Number(style.top)).toBeGreaterThanOrEqual(MENU_EDGE);
+        const panel = renderer!.root.find((node) => typeof node.type === "string" && node.props.testID === "menu-panel");
+        expect(StyleSheet.flatten(panel.props.style).maxHeight).toBeLessThanOrEqual(220 - MENU_EDGE * 2);
+      } finally {
+        act(() => renderer?.unmount());
         vi.unstubAllGlobals();
       }
     });

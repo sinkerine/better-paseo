@@ -1,5 +1,5 @@
 /**
- * The block details panel (docs/prototypes/block-details-sheet.md): the open
+ * The block details panel (https://github.com/RoundRedDot/better-paseo/blob/f2ab453297c4ccb88a08e2129af0cb3528c4e628/docs/prototypes/block-details-sheet.md): the open
  * block's preview drawn as a bottom drawer (phone), a floating bottom panel
  * (tablet) or a right-hand side panel (wide windows), chosen by the window.
  *
@@ -17,18 +17,19 @@
  * drawing the shell scrolled out of the list) brings the panel back as it
  * was, without an entrance.
  */
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Animated, Modal, Platform, StyleSheet, View, useWindowDimensions, type ViewStyle } from "react-native";
-import { Icon } from "@getpaseo/plugin/client/react-native";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import type { ExtendedThemeTokens } from "../../components/theme-tokens";
 import { DetailsShellContext, type BlockEntry, type Detent, type DetailsForm, type DetailsShellValue, type DetailsZoom } from "../contracts";
+import { SelectionTranslationScope } from "../../translation/ui";
+import { TranslationSettingsParentCloseContext } from "../../translation/navigation";
 import { useBlock, useBlockList } from "../block-registry";
-import { detailsApi, useDetails } from "../details-store";
+import { closeDetailsIfCurrent, detailsApi, keepFrameMemory, useDetails } from "../details-store";
 import { DETAILS_BREAKPOINTS, floatingWidth } from "../layout-model";
 import { SWIPE_DISTANCE_RATIO, swipeDecision } from "../gesture-model";
-import { HoverPreviewContext, PreviewActionsContext, PreviewChromeContext, usePanelWrap, type PreviewActions } from "../../ui/hover-preview";
+import { DetailsBodyScrolledContext, HoverPreviewContext, PreviewActionsContext, PreviewChromeContext, usePanelWrap, type PreviewActions } from "../../ui/hover-preview";
 import { PathContext, usePathContextValue } from "../../ui/path-text";
-import { useOpenPath } from "../../ui/use-open-path";
 import { TimelineProseContext } from "../../components/markdown/markdown-view";
 import { TextZoomContext } from "../../ui/text-zoom";
 import { getEnhancerPreferences, updateEnhancerPreferences, useEnhancerPreferences } from "../../preferences";
@@ -37,20 +38,24 @@ import { useInputCapabilities } from "../../ui/use-input-capabilities";
 import { useReducedMotion } from "../../ui/use-reduced-motion";
 import { holdHostGestures } from "../../ui/hold-host-gestures";
 import { useListScrollLock } from "../../ui/scroll-anchor";
-import { DETAILS_MOTION, animate } from "./motion";
+import { useRevealPath } from "../../use-reveal-path";
+import { revealWithSetting } from "../../i18n/file-open-error";
+import { DETAILS_MOTION, animate, useNativeAnimatedValue } from "./motion";
 import { OVERDRAG, panelResponder, type DragTarget } from "./gestures";
 import { useSafeInsets } from "./safe-area";
+import { KEY_OWNER } from "../../ui/key-owner";
 import { useDetailsLayout } from "./use-details-layout";
-import { bindDetailsLayer, keepOffWindowDrag, layerTakesKey, webBodyAtTop } from "./web-layer";
+import { bindDetailsLayer, bindTimelineSpace, bindWorkOutsideClick, keepOffWindowDrag, layerTakesKey, webBodyAtTop } from "./web-layer";
 import { bindDetailsKeys, registerDetailsKeyboardActions } from "../keyboard";
 import { useCopy } from "../../ui/use-copy";
 import { canProbeOlder, noteNavigation, stepDetails, syncTimeline, useHostList } from "./timeline-sync";
 import { DetailsBodyContext, createBodyScroll } from "./body-handover";
+import { createZoomControls } from "./zoom-controls";
 import { BottomDrawer } from "./bottom-drawer";
 import { FloatingPanel } from "./floating-panel";
 import { SidePanel, sideWidth } from "./side-panel";
 import type { Entrance } from "./bottom-panel";
-import { DETAILS_FONT_SIZE_DEFAULT } from "../../../shared/preferences-settings";
+import { clampDetailsZoom, DETAILS_ZOOM_DEFAULT, DETAILS_ZOOM_STEP } from "../../../shared/preferences-settings";
 
 /** Where the open block sits among the navigable blocks: 1-based, 0 when it is not one. */
 export function navigationOf(list: readonly BlockEntry[], id: string): { index: number; count: number; first: string | null } {
@@ -82,7 +87,7 @@ export function stepOpenDetails(agentId: string, direction: -1 | 1): void {
 }
 
 /** Draws the agent's open block, and plays the panel out after it closes. */
-export function DetailsShell({ agentId, tokens }: { agentId: string; tokens: ExtendedThemeTokens }) {
+export const DetailsShell = memo(function DetailsShell({ agentId, tokens }: { agentId: string; tokens: ExtendedThemeTokens }) {
   const state = useDetails(agentId);
   // The block drawn while the exit plays, after the store has let go of it.
   const [lastId, setLastId] = useState<string | null>(state.openId);
@@ -94,10 +99,11 @@ export function DetailsShell({ agentId, tokens }: { agentId: string; tokens: Ext
     setLastId(null);
   }, [agentId]);
   if (!shownId || !entry) return null;
-  return <OpenShell agentId={agentId} tokens={tokens} entry={entry} openId={state.openId} detent={state.detent} fullscreen={state.fullscreen} storeForm={state.form} onExited={onExited} />;
-}
+  return <OpenShell agentId={agentId} tokens={tokens} entry={entry} openId={state.openId} detent={state.detent} fullscreen={state.fullscreen} storeForm={state.form} docked={state.docked === true}
+    canGoBack={(state.back?.length ?? 0) > 0} restored={state.restored ?? null} onExited={onExited} />;
+});
 
-function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeForm, onExited }: {
+function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeForm, docked, canGoBack, restored, onExited }: {
   agentId: string;
   tokens: ExtendedThemeTokens;
   entry: BlockEntry;
@@ -106,6 +112,11 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
   detent: Detent;
   fullscreen: boolean;
   storeForm: DetailsForm;
+  docked: boolean;
+  /** A link inside the panel opened this view over another one. */
+  canGoBack: boolean;
+  /** The view Back returned to, with the scroll it was left at. */
+  restored: { id: string; memory: PreviewMemory | null } | null;
   onExited(): void;
 }) {
   const leaving = openId === null;
@@ -116,16 +127,27 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
   const paneRef = useRef<View>(null);
   const anchor = useCallback(() => paneRef.current, []);
   const host = useHostList(agentId, anchor);
-  const layout = useDetailsLayout(pointer, host);
+  // "Open in panel" asks for the side: make room in the timeline as work details do.
+  const reserveTimeline = entry.reserveTimeline === true || docked;
+  const layout = useDetailsLayout(pointer, host, reserveTimeline, paneRef);
   const [insets, insetProbe] = useSafeInsets();
   const lockList = useListScrollLock();
-  const paths = usePathContextValue(agentId, useOpenPath(agentId));
+  const toast = useToast();
+  const { reveal: revealPath } = useRevealPath(toast);
+  const cwd = useRef<string | undefined>(undefined);
+  const reveal = useCallback((path: string, onMissing?: () => void) => {
+    revealWithSetting(revealPath, toast, cwd.current ?? "", path, onMissing);
+  }, [revealPath, toast]);
+  const paths = usePathContextValue(agentId, reveal);
+  cwd.current = paths.cwd;
 
   // A handover takes the panel over as the last holder left it: no entrance, the same scroll and wrap.
   const [quiet] = useState(() => takesOver(agentId, entry.id));
   const [remembered, setRemembered] = useState<{ id: string; memory: PreviewMemory | null }>(() => ({
     id: entry.id, memory: quiet ? recallPreview(entry.id) : null,
   }));
+  // Back returns to a view as it was left: its body mounts at the recorded scroll.
+  if (remembered.id !== entry.id) setRemembered({ id: entry.id, memory: restored?.id === entry.id ? restored.memory : null });
   const memory = remembered.id === entry.id ? remembered.memory : null;
   const [wrapOn, toggleWrap] = usePanelWrap(memory?.wrap ?? null);
   const openIdRef = useRef(openId);
@@ -137,7 +159,11 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
     return () => {
       release();
       // Stepped away or closed: nothing to take over. Unmounted while open: a handover may.
-      if (openIdRef.current !== id) forgetPreview(id);
+      // A view a link opened another one over keeps its scroll for Back.
+      if (openIdRef.current !== id) {
+        keepFrameMemory(agentId, id, recallPreview(id));
+        forgetPreview(id);
+      }
       else if (shown.get(agentId)?.id === id) shown.set(agentId, { id, until: Date.now() + PREVIEW_HANDOVER_MS });
     };
   }, [agentId, entry.id]);
@@ -147,14 +173,19 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
 
   // The form drawn, which trails the layout's by the form change's fade.
   const [form, setForm] = useState<DetailsForm>(layout.form);
+  const shownPanel = useRef(false);
   const [entrance, setEntrance] = useState<Entrance>(quiet ? "none" : "slide");
-  const formFade = useRef(new Animated.Value(1)).current;
+  const formFade = useNativeAnimatedValue(1);
   const panelTop = useRef<number | null>(null);
   const latest = useRef({ entry, detent, fullscreen, reduced, form, leaving });
   latest.current = { entry, detent, fullscreen, reduced, form, leaving };
   useEffect(() => {
     if (layout.form === form) return;
     const next = layout.form;
+    if (!shownPanel.current) {
+      setForm(next);
+      return;
+    }
     const animation = animate(formFade, 0, latest.current.reduced ? DETAILS_MOTION.reducedMs : DETAILS_MOTION.formOutMs, () => {
       const now = latest.current;
       // Full screen does not carry into or out of the side panel: it opens at its initial size.
@@ -175,9 +206,17 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
   }, [agentId, storeForm, form]);
 
   const close = useCallback(() => detailsApi.close(agentId), [agentId]);
+  const back = useCallback(() => { detailsApi.back(agentId); }, [agentId]);
+  // Android's back button and the iOS escape gesture return to the previous view first.
+  const backOrClose = useCallback(() => { if (!detailsApi.back(agentId)) detailsApi.close(agentId); }, [agentId]);
+  useEffect(() => {
+    if (form !== "side" || openId !== entry.id) return;
+    return bindWorkOutsideClick(layerRef.current, entry.id, () => closeDetailsIfCurrent(agentId, entry.id));
+  }, [agentId, entry.id, form, openId]);
 
-  // ‹ › and the header swipe.
-  const list = useBlockList(agentId);
+  // ‹ › and the header swipe. Non-navigable views (file previews, work cards)
+  // do not step through timeline blocks, so skip subscribing to list churn.
+  const list = useBlockList(entry.navigable ? agentId : null);
   const nav = useMemo(() => navigationOf(list, entry.id), [list, entry.id]);
   useEffect(() => {
     noteNavigation(agentId, nav.first, openId);
@@ -186,15 +225,24 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
     previous: nav.index > 1 || (nav.index === 1 && canProbeOlder(agentId, entry.id)),
     next: nav.index > 0 && nav.index < nav.count,
   }), [agentId, entry.id, nav.index, nav.count]);
-  const slide = useRef(new Animated.Value(0)).current;
-  const slideOpacity = useRef(new Animated.Value(1)).current;
-  const previousHint = useRef(new Animated.Value(0)).current;
-  const nextHint = useRef(new Animated.Value(0)).current;
-  const previousShadow = useRef(new Animated.Value(0)).current;
-  const nextShadow = useRef(new Animated.Value(0)).current;
+  const slide = useNativeAnimatedValue(0);
+  const slideOpacity = useNativeAnimatedValue(1);
+  const previousHint = useNativeAnimatedValue(0);
+  const nextHint = useNativeAnimatedValue(0);
+  const previousShadow = useNativeAnimatedValue(0);
+  const nextShadow = useNativeAnimatedValue(0);
   const panelWidth = form === "side" ? sideWidth(layout.stage, fullscreen)
-    : form === "floating" ? floatingWidth(layout.stage.width)
+    : form === "floating" ? floatingWidth(layout.stage.width, layout.stage.gutter)
       : layout.stage.width;
+  const timelineSpace = useRef<ReturnType<typeof bindTimelineSpace> | null>(null);
+  useLayoutEffect(() => {
+    if (Platform.OS !== "web" || !pointer || !reserveTimeline || form !== "side" || leaving || !layout.ready) return;
+    const reservation = bindTimelineSpace(paneRef.current);
+    timelineSpace.current = reservation;
+    reservation.setWidth(panelWidth);
+    return () => { timelineSpace.current = null; reservation.release(); };
+  }, [reserveTimeline, form, leaving, layout.ready, pointer]);
+  useLayoutEffect(() => { timelineSpace.current?.setWidth(panelWidth); }, [panelWidth]);
   const navRef = useRef({ nav, canStep, panelWidth });
   navRef.current = { nav, canStep, panelWidth };
   const slideTo = useCallback((direction: -1 | 1) => {
@@ -326,20 +374,18 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
   }, [runSync]);
 
   const bodyScroll = useMemo(() => createBodyScroll(), []);
+  const zoomControls = useMemo(() => createZoomControls(), []);
 
-  // Phones keep the timeline's body size; tablets use a denser 7/8 ratio.
-  // The saved pinch value scales either relative to the host's content size.
-  const { detailsFontSize } = useEnhancerPreferences();
+  const { detailsZoomPercent } = useEnhancerPreferences();
   const [liveZoom, setLiveZoom] = useState<number | null>(null);
-  const zooms = Platform.OS !== "web";
   const window = useWindowDimensions();
-  const proseScale = Math.min(window.width, window.height) < DETAILS_BREAKPOINTS.drawerEnter ? 1 : 7 / 8;
-  const textSize = liveZoom ?? detailsFontSize;
-  const textZoom = zooms ? Math.round(tokens.typography.content.size * proseScale * textSize / DETAILS_FONT_SIZE_DEFAULT) : 0;
-  const zoomRef = useRef(textSize);
-  zoomRef.current = textSize;
-  const zoom = useMemo<DetailsZoom | undefined>(() => (zooms ? {
-    base: DETAILS_FONT_SIZE_DEFAULT,
+  const tabletSize = Math.min(window.width, window.height) >= DETAILS_BREAKPOINTS.drawerEnter;
+  const percent = liveZoom ?? detailsZoomPercent;
+  const textZoom = useMemo(() => ({ scale: percent / 100, source: tokens }), [percent, tokens]);
+  const zoomRef = useRef(percent);
+  zoomRef.current = percent;
+  const zoom = useMemo<DetailsZoom>(() => ({
+    base: DETAILS_ZOOM_DEFAULT,
     current: () => zoomRef.current,
     preview(next) {
       zoomRef.current = next;
@@ -347,33 +393,40 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
     },
     commit(next) {
       zoomRef.current = next;
-      if (getEnhancerPreferences().detailsFontSize !== next) updateEnhancerPreferences({ detailsFontSize: next });
+      if (getEnhancerPreferences().detailsZoomPercent !== next) updateEnhancerPreferences({ detailsZoomPercent: next });
       setLiveZoom(null);
     },
-  } : undefined), [zooms]);
+  }), []);
 
   // Web keys while the panel is open (`keyboard.ts`): only this lease holder's
   // layer, and only while its pane is shown. ← → take the panel's own step.
   const { copy } = useCopy();
-  const keys = useRef({ step, toggleWrap, toggleFullscreen, copy });
-  keys.current = { step, toggleWrap, toggleFullscreen, copy };
+  const keys = useRef({ step, toggleWrap, toggleFullscreen, copy, zoom });
+  keys.current = { step, toggleWrap, toggleFullscreen, copy, zoom };
   useEffect(() => {
     if (Platform.OS !== "web" || leaving) return;
     const unregister = registerDetailsKeyboardActions(agentId, {
       step: (direction) => keys.current.step(direction),
       toggleWrap: () => keys.current.toggleWrap(),
       toggleFullscreen: () => keys.current.toggleFullscreen(),
+      changeFontSize: (change) => {
+        const page = zoomControls.read();
+        if (page) return change === 0 ? page.reset() : page.step(change);
+        const zoom = keys.current.zoom;
+        zoom.commit(change === 0 ? zoom.base : clampDetailsZoom(zoom.current() + change * DETAILS_ZOOM_STEP));
+      },
       copyPrimary: () => {
         const primary = latest.current.entry.copies()[0];
         if (primary?.text) void keys.current.copy(primary.text, { label: primary.label });
       },
     });
-    const unbind = bindDetailsKeys(agentId, (event) => layerTakesKey(layerRef.current, event));
+    const owner = layout.sidebarChat ? (layerRef.current as unknown as HTMLElement)?.closest(KEY_OWNER) : null;
+    const unbind = bindDetailsKeys(agentId, (event) => layerTakesKey(layerRef.current, event), owner);
     return () => {
       unbind();
       unregister();
     };
-  }, [agentId, leaving]);
+  }, [agentId, leaving, zoomControls, layout.sidebarChat]);
   const bodyAtTop = useCallback(() => (Platform.OS === "web" ? webBodyAtTop(layerRef.current) : bodyScroll.atTop()), [bodyScroll]);
 
   const shellValue = useMemo<DetailsShellValue>(() => ({
@@ -388,10 +441,15 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
     canStep,
     step,
     close,
+    back: canGoBack ? back : undefined,
     toggleFullscreen,
     headerHandlers: touch ? (headerPan.panHandlers as unknown as Record<string, unknown>) : undefined,
     zoom,
-  }), [agentId, entry, form, detent, fullscreenOn, pointer, nav.index, nav.count, canStep, step, close, toggleFullscreen, touch, headerPan, zoom]);
+    zoomControls,
+  }), [agentId, entry, form, detent, fullscreenOn, pointer, nav.index, nav.count, canStep, step, close, canGoBack, back, toggleFullscreen, touch, headerPan, zoom, zoomControls]);
+  // Each block's body starts at its top: the toolbar's edge waits for its first scroll.
+  const [bodyScrolled, setBodyScrolled] = useState(false);
+  useLayoutEffect(() => setBodyScrolled(false), [entry.id]);
   const actions = useMemo<PreviewActions>(() => ({
     maximizable: true,
     maximized: fullscreenOn,
@@ -402,20 +460,25 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
     remembered: memory,
     fill: true,
     wrap: { on: wrapOn, toggle: toggleWrap, tokens },
+    setBodyScrolled,
   }), [toggleFullscreen, fullscreenOn, close, entry.id, memory, wrapOn, toggleWrap, tokens]);
 
   const content = (
+    <TranslationSettingsParentCloseContext.Provider value={close}>
     <DetailsShellContext.Provider value={shellValue}>
       <PreviewChromeContext.Provider value="details">
         <HoverPreviewContext.Provider value>
           <PathContext.Provider value={paths}>
             <PreviewActionsContext.Provider value={actions}>
+              <DetailsBodyScrolledContext.Provider value={bodyScrolled}>
               <DetailsBodyContext.Provider value={bodyScroll}>
-                <TimelineProseContext.Provider value={zooms || form === "drawer"}>
+                <TimelineProseContext.Provider value={true}>
                   <TextZoomContext.Provider value={textZoom}>
                     <View style={styles.content}>
                       <Animated.View testID="details-content" style={[styles.content, { opacity: slideOpacity, transform: [{ translateX: slide }] }] as never}>
-                        {entry.render()}
+                        {Platform.OS === "web" ? <SelectionTranslationScope agentId={agentId} kind={entry.kind === "thought" ? "reasoning" : "tool_output"} streaming={false}>
+                          {entry.render()}
+                        </SelectionTranslationScope> : entry.render()}
                       </Animated.View>
                       {form === "drawer" || touch ? <>
                         <Animated.View testID="details-swipe-previous" pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants"
@@ -437,14 +500,20 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
                   </TextZoomContext.Provider>
                 </TimelineProseContext.Provider>
               </DetailsBodyContext.Provider>
+              </DetailsBodyScrolledContext.Provider>
             </PreviewActionsContext.Provider>
           </PathContext.Provider>
         </HoverPreviewContext.Provider>
       </PreviewChromeContext.Provider>
     </DetailsShellContext.Provider>
+    </TranslationSettingsParentCloseContext.Provider>
   );
 
-  const frame = insets === null ? null : form === "side" ? (
+  const phoneDrawer = Platform.OS !== "web" && form === "drawer";
+  const panelStage = phoneDrawer ? { ...layout.stage, width: window.width } : layout.stage;
+  const ready = layout.ready && (shownPanel.current || form === layout.form);
+  if (ready && insets !== null) shownPanel.current = true;
+  const frame = insets === null || !ready ? null : form === "side" ? (
     <SidePanel
       key="side"
       tokens={tokens}
@@ -455,7 +524,10 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
       leaving={leaving}
       onExited={onExited}
       wide={fullscreen}
-      resizable={pointer && Platform.OS === "web"}
+      resizable={pointer && Platform.OS === "web" || Platform.OS === "ios" && Platform.isPad
+        || Platform.OS === "android" && tabletSize}
+      onResizeStart={() => { if (fullscreen) detailsApi.setFullscreen(agentId, false); }}
+      onWidthChange={(width) => timelineSpace.current?.setWidth(width)}
       onOutside={close}
     >
       {content}
@@ -465,8 +537,9 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
     blockId: entry.id,
     body: bodyScroll,
     tokens,
-    stage: layout.stage,
-    insets,
+    stage: panelStage,
+    inSidebar: layout.sidebarChat,
+    insets: layout.boardTop === undefined ? insets : { top: 0, bottom: 0 },
     detent,
     reduced,
     entrance,
@@ -482,21 +555,28 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
     children: content,
   });
 
+  // The side panel slides in from its pane's right edge: clip the stage to the
+  // pane so the panel never draws over a split pane beside it.
   const stage = (
-    <Animated.View testID="details-stage" pointerEvents="box-none" style={[StyleSheet.absoluteFill, { left: layout.left, width: layout.stage.width, opacity: formFade }] as never}>
+    <Animated.View testID="details-stage" pointerEvents="box-none" style={[StyleSheet.absoluteFill,
+      { left: phoneDrawer ? 0 : layout.left, width: panelStage.width, opacity: formFade },
+      layout.boardTop !== undefined && { top: layout.boardTop, height: panelStage.height, bottom: undefined },
+      form === "side" ? styles.clip : null] as never}>
       {frame}
     </Animated.View>
   );
   if (Platform.OS === "web") {
     return <>
-      <View ref={paneRef} testID="details-pane-probe" onLayout={layout.measure} style={styles.paneProbe} />
-      <WebLayer layerRef={layerRef} catches={form === "drawer"}>{stage}</WebLayer>
+      <View ref={paneRef} testID="details-pane-probe" onLayout={layout.measure} collapsable={false} style={styles.paneProbe} />
+      <WebLayer layerRef={layerRef} catches={form === "drawer"}>
+        {stage}
+      </WebLayer>
     </>;
   }
   return (
     <>
-      <View ref={paneRef} testID="details-pane-probe" onLayout={layout.measure} style={styles.paneProbe} />
-      <Modal visible transparent animationType="none" statusBarTranslucent onRequestClose={close}>
+      <View ref={paneRef} testID="details-pane-probe" onLayout={layout.measure} collapsable={false} style={styles.paneProbe} />
+      <Modal visible transparent animationType="none" statusBarTranslucent onRequestClose={backOrClose}>
         <View ref={layerRef} testID="details-layer" pointerEvents="box-none" style={StyleSheet.absoluteFill}>
           {insetProbe}
           {stage}
@@ -508,7 +588,7 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
 
 /**
  * The web layer: raised to the top layer over the window on mount. It lets
- * the pointer through outside the panel, except for the drawer's scrim.
+ * the pointer through outside the pane. A floating panel catches presses in its own stage.
  */
 function WebLayer({ layerRef, catches, children }: {
   layerRef: React.RefObject<View | null>;
@@ -516,7 +596,6 @@ function WebLayer({ layerRef, catches, children }: {
   children: React.ReactNode;
 }) {
   useLayoutEffect(() => bindDetailsLayer(layerRef.current), [layerRef]);
-  // The drawer's scrim catches the whole window, title bar included; the other forms let it through.
   useLayoutEffect(() => (catches ? keepOffWindowDrag(layerRef.current) : undefined), [layerRef, catches]);
   return (
     <View ref={layerRef} testID="details-layer" pointerEvents={catches ? "auto" : "box-none"} style={styles.webLayer}>
@@ -527,6 +606,7 @@ function WebLayer({ layerRef, catches, children }: {
 
 const styles = StyleSheet.create({
   paneProbe: { width: "100%", height: 0 },
+  clip: { overflow: "hidden" },
   content: { flexGrow: 1, flexShrink: 1, minHeight: 0 },
   swipeHint: { position: "absolute", top: 0, bottom: 0, justifyContent: "center" },
   swipePrevious: { left: 8 },

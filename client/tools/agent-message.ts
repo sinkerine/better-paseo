@@ -20,7 +20,7 @@ export function readAgentMessage(message: AgentMessage): AgentStatusData {
   // A received message is user-authored content, including any literal tags.
   const notification = message.event === "message" ? undefined : readAgentStatus({ type: "plain_text", text: message.text });
   const wrapped = notification?.agentId === message.sender.id &&
-    (notification.status === status || message.event === "errored" && notification.status === "was canceled");
+    EVENT[notification.status] === message.event;
   return {
     agentId: message.sender.id,
     title: message.sender.title ?? message.sender.id,
@@ -30,7 +30,7 @@ export function readAgentMessage(message: AgentMessage): AgentStatusData {
 }
 
 const EVENT: Record<AgentStatus, AgentMessage["event"] | undefined> = {
-  finished: "finished", errored: "errored", "needs permission": "permission-required", "was closed": "closed",
+  finished: "finished", errored: "errored", "needs permission": "permission-required", "was closed": "closed", "was archived": "closed", "was deleted": "closed",
   // The supervisor files a cancel under the errored event (agent-prompt.ts).
   "was canceled": "errored", message: undefined,
 };
@@ -50,6 +50,20 @@ export function agentMessageFromDetail(detail: unknown): AgentMessage | undefine
   if (!event) return undefined;
   const text = (detail as { text: string }).text;
   return { event, sender: { id: status.agentId, title: status.title }, text };
+}
+
+/**
+ * Codex receives a supervisor notification as a call named for its event
+ * (`agent_finished`, `heartbeat`, …) rather than `agent_message`; its text is
+ * the same notification, so it is read back the same way.
+ */
+export const AGENT_NOTICE_NAMES: ReadonlySet<string> = new Set([
+  "agent_finished", "agent_errored", "agent_needs_permission", "agent_closed", "agent_canceled", "heartbeat",
+]);
+
+/** A notice-named call's notification, or undefined when its text is not one. */
+export function agentNoticeMessage(name: string | undefined, detail: unknown): AgentMessage | undefined {
+  return name && AGENT_NOTICE_NAMES.has(name) ? agentMessageFromDetail(detail) : undefined;
 }
 
 /**

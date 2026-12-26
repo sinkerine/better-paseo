@@ -1,3 +1,4 @@
+vi.mock("../../client/state/home-directory", () => ({ useHomeDirectory: () => undefined }));
 /**
  * A scheduled task's card is a ticket: two half-circle notches cut into its
  * sides between the title and the rows below, joined by a dashed rule. The
@@ -14,7 +15,7 @@ vi.hoisted(() => {
 });
 
 vi.mock("react-native", async () => import("./helpers/rn-mock"));
-vi.mock("@getpaseo/plugin/client/react-native", async () => {
+vi.mock("@getpaseo/plugin/client/ui", async () => {
   const react = await import("react");
   const rn = await import("./helpers/rn-mock");
   return {
@@ -149,7 +150,7 @@ describe("scheduled task card: surface", () => {
       expect(styleOf(tree.root, `task-card-ticket-notch-${side}`)).toMatchObject({ width: REACH, height: REACH * 2, overflow: "hidden" });
     }
     const rule = styleOf(tree.root, "task-card-ticket-rule");
-    expect(rule).toMatchObject({ height: TICKET_RULE.width, ...dashedRule(tokens.card.buttonBorder) });
+    expect(rule).toMatchObject({ height: 0.5, ...dashedRule(theme === DARK ? "#4e4e53" : "#d1d1d2") });
     expect(String(rule.experimental_backgroundImage)).toContain(`${TICKET_RULE.dash}px, transparent ${TICKET_RULE.dash}px, transparent ${TICKET_RULE.dash + TICKET_RULE.gap}px`);
     expect(rule).toMatchObject({ experimental_backgroundSize: `${TICKET_RULE.dash + TICKET_RULE.gap}px 100%`, experimental_backgroundRepeat: "repeat-x" });
     // Neither the surface nor its parts take a touch or a screen reader's focus.
@@ -219,7 +220,7 @@ describe("scheduled task card: surface", () => {
     expect(styleOf(tree.root, "task-card-ticket-stub")).toEqual({ height: 10 });
     expect(styleOf(tree.root, `task-card-${card.id}`)).toMatchObject({ backgroundColor: "transparent", borderColor: "transparent", boxShadow: "none" });
     expect(styleOf(tree.root, "task-card-ticket-tail-surface")).toMatchObject({ backgroundColor: tokens.card.background, borderColor: tokens.card.border, boxShadow: tokens.card.shadow });
-    expect(styleOf(tree.root, "task-card-ticket-rule")).toMatchObject(dashedRule(tokens.card.buttonBorder));
+    expect(styleOf(tree.root, "task-card-ticket-rule")).toMatchObject(dashedRule(theme === DARK ? "#4e4e53" : "#d1d1d2"));
     // A row below the title takes the stub's place; the same rows stay mounted either way.
     await act(async () => tree.update(element(card, { theme: theme as never })));
     expect(all(tree.root, "task-card-ticket-stub")).toHaveLength(0);
