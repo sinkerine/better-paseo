@@ -762,6 +762,7 @@ const assistantBlockStyles = StyleSheet.create({
 });
 
 function LiveAssistantMessageRenderer({
+  turnActions,
   agentId,
   item,
   theme,
@@ -841,7 +842,8 @@ function LiveAssistantMessageRenderer({
   );
 
   // Above a 0.17.5+ host's turn footer the reply's own footer comes last.
-  const hostFooter = useHostDrawsTurnFooter();
+  const hostDraws = useHostDrawsTurnFooter();
+  const hostFooter = hostDraws && turnActions === undefined;
   const compensated = preferences.compactReplySpacing && !streaming && rowBelow;
   const footer = (
     <TurnFooter
@@ -853,6 +855,7 @@ function LiveAssistantMessageRenderer({
       compact={layout.compact}
       streaming={streaming}
       takenBack={compensated ? ROW_GAP_COMPENSATION : 0}
+      turnActions={turnActions}
     />
   );
 
@@ -893,7 +896,7 @@ function LiveAssistantMessageRenderer({
       )}
       {/* A split reply draws the card on the block that carries the whole text, as its footer does. */}
       {!envelope && !streaming && standardFoldActive(preferences) && (item.data.blockIndex === undefined || item.data.messageText !== undefined) ? (
-        <ReplyTurnWork agentId={agentId} at={timestamp.getTime()} text={messageText} handover={isTail && !turnRunning}
+        <ReplyTurnWork agentId={agentId} at={timestamp.getTime()} text={messageText} handover={isTail && !turnRunning} flushBottom={hostFooter}
           tokens={tokens} compact={layout.compact} />
       ) : null}
       {/* A streaming row only observes completion usage; the visible footer
@@ -949,8 +952,8 @@ export function useLiveTurnWork(agentId: string, at: number, candidate: boolean)
  * work the tail card still holds; the read of the ended turn then turns it
  * into the settled card in place.
  */
-const ReplyTurnWork = memo(function ReplyTurnWork({ agentId, at, text, handover, tokens, compact }: {
-  agentId: string; at: number; text: string; handover: boolean; tokens: ReturnType<typeof useThemeTokens>; compact: boolean;
+const ReplyTurnWork = memo(function ReplyTurnWork({ agentId, at, text, handover, flushBottom, tokens, compact }: {
+  agentId: string; at: number; text: string; handover: boolean; flushBottom: boolean; tokens: ReturnType<typeof useThemeTokens>; compact: boolean;
 }) {
   const paseo = usePaseo();
   const anchor = useMemo((): WorkAnchor => ({ kind: "reply", at, text }), [at, text]);
@@ -959,7 +962,6 @@ const ReplyTurnWork = memo(function ReplyTurnWork({ agentId, at, text, handover,
   const pending = !settled.work && running.work && running.work.running && at >= running.work.since ? running.work : null;
   const work = settled.work ?? pending;
   useHoldRunningCard(agentId, pending !== null && work === pending);
-  const flushBottom = useHostDrawsTurnFooter();
   return work ? <TurnWorkCard agentId={agentId} at={at} work={work} store={settled.store} tokens={tokens} compact={compact} flushBottom={flushBottom} /> : null;
 });
 
@@ -1039,7 +1041,9 @@ const TurnFooter = memo(function TurnFooter({
   compact,
   streaming,
   takenBack,
+  turnActions,
 }: {
+  turnActions?: React.ReactNode;
   agentId: string;
   text: string;
   at: Date;
@@ -1059,12 +1063,13 @@ const TurnFooter = memo(function TurnFooter({
   const timing = useTurnFooter(paseo, agentId, at.getTime(), text, running, streaming);
   const shown = useEnhancerPreferences().showReplyFooter;
   const hiddenQuestion = useHiddenQuestion(agentId, timing?.trailingQuestion);
-  if (!timing || !shown) return null;
+  // An inline host leaves its menu to this row, footer or not.
+  if (!timing || !shown) return turnActions ? <View style={{ alignSelf: "flex-start" }}>{turnActions}</View> : null;
   return <CompletedReplyFooter agentId={agentId} replyAt={at.getTime()} text={text} theme={theme} at={new Date(timing.completedAt)} tokens={tokens}
     compact={compact} durationMs={timing.durationMs} startedAt={timing.startedAt} usage={timing.usage}
     turnProvider={timing.provider} turnModel={timing.model} turnThinkingOptionId={timing.thinkingOptionId}
     hostFooterBelow={timing.endsTurn || hiddenQuestion}
-    takenBack={takenBack - (hiddenQuestion ? HOST_ITEM_GAP : 0)} />;
+    takenBack={takenBack - (hiddenQuestion ? HOST_ITEM_GAP : 0)} turnActions={turnActions} />;
 });
 
 const HOST_FOOTER_BELOW = new Map<number, { spaceAbove: number }>();
@@ -1077,7 +1082,8 @@ function hostFooterSpace(takenBack: number): { spaceAbove: number } {
 /** The host's footer hangs under a later row of the turn: nothing to take back. */
 const HOST_FOOTER_ELSEWHERE = { spaceAbove: 0 };
 
-function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compact, durationMs, startedAt, usage, turnProvider, turnModel, turnThinkingOptionId, hostFooterBelow, takenBack }: {
+function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compact, durationMs, startedAt, usage, turnProvider, turnModel, turnThinkingOptionId, hostFooterBelow, takenBack, turnActions }: {
+  turnActions?: React.ReactNode;
   agentId: string;
   /** The reply row's timestamp, which its split rows share. */
   replyAt: number;
@@ -1105,7 +1111,7 @@ function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compa
   const currentProvider = useAgent(agentId, (agent) => agent.provider);
   const agentName = turnProvider ?? currentProvider;
   const workspaceId = useAgent(agentId, (agent) => agent.workspaceId);
-  const hostDraws = useDetectHostTurnFooter(workspaceId);
+  const hostDraws = useDetectHostTurnFooter(workspaceId) && turnActions === undefined;
   const cwd = useAgent(agentId, (agent) => agent.cwd);
   const paseo = usePaseo();
   const modelId = turnModel ?? null;
@@ -1119,7 +1125,7 @@ function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compa
   return <AssistantFooter translation={translation} text={text} at={at} agentName={agentName} modelId={modelId} modelName={model.modelName}
     thinkingLabel={model.thinkingLabel}
     durationMs={durationMs} startedAt={startedAt} usage={usage} tokens={tokens} compact={compact}
-    hostFooter={hostDraws ? hostFooterBelow ? hostFooterSpace(takenBack) : HOST_FOOTER_ELSEWHERE : null} />;
+    hostFooter={hostDraws ? hostFooterBelow ? hostFooterSpace(takenBack) : HOST_FOOTER_ELSEWHERE : null} turnActions={turnActions} />;
 }
 
 /**

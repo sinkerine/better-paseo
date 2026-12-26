@@ -267,6 +267,8 @@ export default function contribute(hostContext: PluginClientContext) {
 
   const removeAssistantRenderer = client.addTimelineRenderer({
     kind: "omp-assistant",
+    // Newer than the SDK this builds against; a host without it draws its own footer below.
+    ...({ turnActions: "inline" } as object),
     version: 1,
     schema: z.object({ text: z.string(), phase: z.string().optional(),
       blockIndex: z.number().int().nonnegative().optional(), messageText: z.string().optional(),

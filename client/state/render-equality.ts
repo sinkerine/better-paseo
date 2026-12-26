@@ -19,7 +19,7 @@
  * renderer reads through hooks (preferences, agent snapshots, the disclosure
  * store) still updates it: memo only filters what arrives as props.
  */
-import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import type { ComposerTimelineItemProps as PluginTimelineItemProps } from "../ui/chat-composer";
 import { themeKey } from "../ui/tokens/theme-key";
 import type { AgentMessage } from "../tools/agent-message";
 
@@ -90,6 +90,7 @@ export function reasoningPropsEqual<T extends TextData>(prev: Props<T>, next: Pr
 }
 
 export function assistantPropsEqual<T extends TextData>(prev: Props<T>, next: Props<T>): boolean {
+  if (prev.turnActions !== next.turnActions) return false;
   const a = prev.item.data;
   const b = next.item.data;
   return (

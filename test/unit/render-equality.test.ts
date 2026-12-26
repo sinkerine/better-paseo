@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import type { ComposerTimelineItemProps as PluginTimelineItemProps } from "../../client/ui/chat-composer";
 import {
   assistantPropsEqual,
   noticePropsEqual,
@@ -107,6 +107,14 @@ describe("text renderers", () => {
     expect(reasoningPropsEqual(props(thought, 1), props(thought, 2))).toBe(true);
     expect(reasoningPropsEqual(props(thought), props({ ...thought, text: `${thought.text}.` }))).toBe(false);
     expect(reasoningPropsEqual(props(thought), props({ ...thought, phase: "complete" }))).toBe(false);
+  });
+
+  it("assistant refreshes host actions when pending state changes without new text", () => {
+    const reply = { text: "Hello", phase: "complete" };
+    const ready = props(reply, 1000, { turnActions: "ready" });
+    expect(assistantPropsEqual(ready, props(reply, 1000, { turnActions: "ready" }))).toBe(true);
+    expect(assistantPropsEqual(ready, props(reply, 1000, { turnActions: "pending" }))).toBe(false);
+    expect(assistantPropsEqual(ready, props(reply, 1000, { turnActions: null }))).toBe(false);
   });
 
   it("assistant compares text, phase and timestamp", () => {

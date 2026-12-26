@@ -227,6 +227,35 @@ describe.each(["web", "ios"] as const)("completed-turn toolbar on %s", (platform
     } finally { act(() => renderer.unmount()); }
   });
 
+  it("keeps its whole footer, with the host's menu in it, on a host that leaves placing the menu to the plugin", async () => {
+    runtime.hostFooter = true;
+    const refetch = vi.fn<PaseoAgentTimelineHandle["refetch"]>(async () => page([
+      entry({ type: "user_message", text: "prompt" }, 1, 1000, "one"),
+      entry({ type: "assistant_message", text: "answer" }, 2, 61000, "one"),
+    ]));
+    const release = Object.assign(vi.fn(), { ready: Promise.resolve(), subscriptionId: "s", release: async () => {} });
+    runtime.api = { agents: { ref: () => ({ timeline: { refetch, subscribe: () => release } }) },
+      providers: { listModels: async () => catalog } };
+    let renderer!: ReturnType<typeof TestRenderer.create>;
+    await act(async () => { renderer = TestRenderer.create(React.createElement(LiveAssistantRenderer, {
+      agentId: "inline-actions", theme, host: { id: "local", label: "Local" }, layout: { platform, compact: platform !== "web" },
+      timestamp: new Date(61000), item: { type: "plugin", kind: "omp-assistant", version: 1, data: { text: "answer", phase: "complete" } },
+      turnActions: React.createElement("HostTurnActions"),
+    } as PluginTimelineItemProps<LiveAssistantPayload>)); });
+    const menus = () => renderer.root.findAllByType("HostTurnActions" as never);
+    try {
+      const footer = renderer.root.findByType(AssistantFooter);
+      expect(footer.props.hostFooter).toBeNull();
+      expect(footer.findAllByProps({ accessibilityLabel: "Copy reply" }).length).toBeGreaterThan(0);
+      expect(footer.findAllByType("HostTurnActions" as never)).toHaveLength(1);
+      expect(menus()).toHaveLength(1);
+      // Hiding the plugin's footer must not take the host's menu with it.
+      await act(async () => updateEnhancerPreferences({ showReplyFooter: false }));
+      expect(renderer.root.findAllByType(AssistantFooter)).toHaveLength(0);
+      expect(menus()).toHaveLength(1);
+    } finally { act(() => renderer.unmount()); resetEnhancerPreferences(); }
+  });
+
   it.each([
     { case: "a later prompt drawn by anyone", after: [entry({ type: "user_message", text: "next" }, 3, 90000, "two")], below: true },
     { case: "a sub-agent call of its turn, which keeps its row", after: [entry({ type: "tool_call", callId: "c-kept", name: "Agent", status: "completed",
