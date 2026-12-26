@@ -533,17 +533,20 @@ function subagentChild(subagent: ProviderSubagent, parent: TaskCard): TaskChild 
 /**
  * The card with its provider subagents: their rows after the Paseo
  * children, and a failure since the latest prompt marks a finished parent
- * failed and moves it to review. A parent still at work keeps its lane;
- * its rows say what failed.
+ * failed and moves it to review once no subagent or subtask is still active.
+ * A parent still at work keeps its lane; its rows say what failed.
  */
 export function withSubagents(card: TaskCard, subagents: readonly ProviderSubagent[] | undefined): TaskCard {
   const shown = shownSubagents(subagents);
   if (shown.length === 0) return card;
+  const hasActive =
+    shown.some((subagent) => subagent.status === "running") ||
+    card.children.some((child) => child.status === "running" || child.status === "needs_input");
   const failed = shown.filter((subagent) => subagent.status === "failed" && epoch(subagent.updatedAt) > epoch(card.timing.lastUserMessageAt)).length;
   const finished = card.lane === "review" || card.lane === "done";
   return {
     ...card,
-    ...(failed > 0 && finished
+    ...(failed > 0 && finished && !hasActive
       ? { lane: "review" as const, status: "failed" as const, error: card.error ?? subagentError(failed) }
       : null),
     children: [...card.children, ...shown.map((subagent) => subagentChild(subagent, card))],
@@ -1392,10 +1395,10 @@ function createStore(api: PaseoApi, hostId?: string): TaskStore {
     let cardsChanged = false;
     for (const affectedId of affected) if (refreshFinalCard(affectedId)) cardsChanged = true;
     if (wasActive && oldParent) dropIfUnreferenced(oldParent);
-    // A prompt after the failure is the person acting on it: the parent may go.
+    // A prompt after the failure is the person acting on it: the parent may go unless a subagent still runs.
     const subagentMembers = sourceMembers.get(SUBAGENT_KEY);
     if (subagentsByParent.has(agent.id) && subagentMembers) {
-      if (failsBySubagent(agent.id, agent.lastUserMessageAt)) subagentMembers.add(agent.id);
+      if (keepsSubagentParent(agent.id, agent.lastUserMessageAt)) subagentMembers.add(agent.id);
       else subagentMembers.delete(agent.id);
     }
     if (!resent || cardsChanged) notify();
@@ -1942,11 +1945,13 @@ function createStore(api: PaseoApi, hostId?: string): TaskStore {
     });
   }
 
-  /** Whether the agent's card would show a provider subagent failure: one since its prompt, and since a read mark taken after it. */
-  function failsBySubagent(id: string, lastUserMessageAt: string | null): boolean {
+  /** Whether a provider subagent keeps its parent on the board: one still running, or a failure since its prompt and read mark. */
+  function keepsSubagentParent(id: string, lastUserMessageAt: string | null): boolean {
+    const shown = shownSubagents(subagentsByParent.get(id));
+    if (shown.some((subagent) => subagent.status === "running")) return true;
     const readAt = readMarks.get(id);
     const seen = readAt !== undefined && readAt >= epoch(lastUserMessageAt) ? readAt : Number.NEGATIVE_INFINITY;
-    return shownSubagents(subagentsByParent.get(id)).some((subagent) => subagent.status === "failed" && epoch(subagent.updatedAt) > epoch(lastUserMessageAt) && epoch(subagent.updatedAt) > seen);
+    return shown.some((subagent) => subagent.status === "failed" && epoch(subagent.updatedAt) > epoch(lastUserMessageAt) && epoch(subagent.updatedAt) > seen);
   }
 
   /** The latest failure the board knows the time of: the last turn's error, or a provider subagent's. */
@@ -2053,26 +2058,26 @@ function createStore(api: PaseoApi, hostId?: string): TaskStore {
   }
 
   /**
-   * Keeps every parent with a failure since its latest prompt on the board,
-   * and in the sidebar's review count, whether or not a list holds it: one
-   * the lists do not hold is fetched by id. A parent whose failures are gone
-   * or acted on is let go.
+   * Keeps every parent with a running subagent or a failure since its latest
+   * prompt on the board and in the sidebar's counts, whether or not a list
+   * holds it: one the lists do not hold is fetched by id. A parent whose
+   * active subagents and failures are gone or acted on is let go.
    */
   function syncSubagentParents() {
     let members = sourceMembers.get(SUBAGENT_KEY);
     if (!members) sourceMembers.set(SUBAGENT_KEY, members = new Set());
     for (const id of [...members]) {
       const entry = entries.get(id);
-      if (entry && failsBySubagent(id, entry.agent.lastUserMessageAt)) continue;
+      if (entry && keepsSubagentParent(id, entry.agent.lastUserMessageAt)) continue;
       members.delete(id);
       dropIfUnreferenced(id);
     }
     let budget = SUBAGENT_PARENTS_FETCHED;
     for (const [id, subagents] of subagentsByParent) {
-      if (!subagents.some((subagent) => subagent.status === "failed")) continue;
+      if (!subagents.some((subagent) => subagent.status === "running" || subagent.status === "failed")) continue;
       const entry = entries.get(id);
       if (entry) {
-        if (failsBySubagent(id, entry.agent.lastUserMessageAt)) members.add(id);
+        if (keepsSubagentParent(id, entry.agent.lastUserMessageAt)) members.add(id);
         continue;
       }
       if (subagentParentsAsked.has(id) || budget <= 0) continue;
@@ -2082,12 +2087,12 @@ function createStore(api: PaseoApi, hostId?: string): TaskStore {
     }
   }
 
-  /** A failed parent no list holds, or one a list let go: read by id, kept while its failure shows. */
+  /** A parent kept by its subagents that no list holds: read by id, kept while active or failing. */
   function fetchSubagentParent(id: string, run: number) {
     void api.agents.ref(id).refresh().then((result) => {
       if (run !== generation) return;
       const members = sourceMembers.get(SUBAGENT_KEY);
-      if (!result || isArchived(result.agent) || !failsBySubagent(id, result.agent.lastUserMessageAt)) {
+      if (!result || isArchived(result.agent) || !keepsSubagentParent(id, result.agent.lastUserMessageAt)) {
         if (members?.delete(id)) dropIfUnreferenced(id);
         return;
       }

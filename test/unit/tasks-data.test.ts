@@ -2479,15 +2479,38 @@ describe("Tasks data store", () => {
     }
 
     it("marks a finished parent failed in review, with a row per failure since its prompt", () => {
-      const card = withSubagents(doneCard(), [subagent("b", { createdAt: "2026-10-22T09:13:00.000Z" }), subagent("a"), subagent("c", { status: "running", createdAt: "2026-10-22T09:14:00.000Z" })]);
+      const card = withSubagents(doneCard(), [subagent("b", { createdAt: "2026-10-22T09:13:00.000Z" }), subagent("a"), subagent("c", { status: "completed", createdAt: "2026-10-22T09:14:00.000Z" })]);
       expect(card).toMatchObject({ lane: "review", status: "failed", error: "2 subagents failed" });
       expect(card.children.map((child) => [child.id, child.kind, child.status, child.title])).toEqual([
         ["a", "provider", "failed", "RRD-a task"],
         ["b", "provider", "failed", "RRD-b task"],
-        ["c", "provider", "running", "RRD-c task"],
+        ["c", "provider", "done", "RRD-c task"],
       ]);
       expect(card.children[0]).toMatchObject({ provider: card.provider, subtitle: "general-purpose · Opus 5.5 · High · 189.7k tokens", subagentType: "general-purpose", lane: "review" });
       expect(card.children[0]!.timing).toMatchObject({ lastTurnMs: 6 * 60_000 + 55_000, lastTurnEndedAt: "2026-10-22T09:18:55.000Z" });
+    });
+
+    it("keeps a finished parent running while a provider subagent still runs even if others failed", () => {
+      const subagents = [
+        subagent("a"),
+        subagent("b", { createdAt: "2026-10-22T09:13:00.000Z" }),
+        subagent("c", { status: "running", createdAt: "2026-10-22T09:14:00.000Z" }),
+      ];
+      const card = withActiveSubtasks(withSubagents(doneCard(), subagents));
+      expect(card).toMatchObject({ lane: "running", status: "running", waitingOnSubtasks: true, error: null });
+      expect(card.children.map((child) => [child.id, child.status])).toEqual([
+        ["a", "failed"],
+        ["b", "failed"],
+        ["c", "running"],
+      ]);
+
+      // Once the running subagent finishes, the failures surface in review.
+      const settled = withActiveSubtasks(withSubagents(doneCard(), [
+        subagents[0]!,
+        subagents[1]!,
+        subagent("c", { status: "completed", createdAt: "2026-10-22T09:14:00.000Z" }),
+      ]));
+      expect(settled).toMatchObject({ lane: "review", status: "failed", error: "2 subagents failed" });
     });
 
     it("gives each provider subagent a read-only card in its own lane, hidden with subtasks while its parent shares the lane", () => {
