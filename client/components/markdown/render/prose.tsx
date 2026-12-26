@@ -117,10 +117,11 @@ function IOSProseWithPaths({ component: Component, nativeProps, source, context 
     const link = source.links[linkIndex(nativeEvent.url)];
     if (!link) return;
     if (link.kind === "url") { openLink(link.target); return; }
-    const absolutePath = link.kind === "file" ? resolveLocalLink(link.target, paths.cwd) : formatPath(link.target, paths).absolutePath;
+    const formatted = link.kind === "file" ? null : formatPath(link.target, paths);
+    const absolutePath = formatted ? formatted.absolutePath : resolveLocalLink(link.target, paths.cwd);
     const reveal = context.onRevealPath ?? paths.reveal;
     if ((capabilities.touch && !capabilities.hover) || !reveal) {
       void copy(absolutePath, { feedback: "toast", label: "Copy path" });
-    } else reveal(absolutePath);
+    } else reveal(absolutePath + (formatted?.suffix ?? ""));
   }} />;
 }

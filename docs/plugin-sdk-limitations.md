@@ -6,7 +6,9 @@ against `@getpaseo/plugin` 0.12.0 and 0.13.0-beta.1 and Paseo `origin/main`. Eac
 evidence and the workaround this plugin uses; the user-facing summary is the README's
 [What a plugin cannot do](../README.md#what-a-plugin-cannot-do).
 
-1. **No file navigation.** Timeline renderer props are exactly `{agentId, theme, host, layout,
+1. **No file navigation on older hosts.** Paseo versions with `useWorkspaceLayout` open files through
+   `open({ panelId: "paseo/file" })` (`client/ui/use-open-path.ts`). The rest of this entry applies
+   to hosts without it. Timeline renderer props are exactly `{agentId, theme, host, layout,
    timestamp, item}`, with no `navigation`. Navigation exists only on screens and panels:
    `navigation.openAgent`, `navigation.openWorkspace` and `navigation.openBrowser` (Electron only);
    the client context adds `openScreen`, `openSettings` and `openPanel`, and `openExternalUrl` opens

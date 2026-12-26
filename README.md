@@ -720,8 +720,8 @@ only their whole names, so `github` and `timeline` stay out.
   content, and an eye toggle that keeps the header where it was pressed.
 - The full-screen viewer zooms from 0.25× to 8× with buttons, the wheel or a pinch about the
   pointer, pans by drag, resets on double press, and closes on a drag up or down, the backdrop,
-  Esc or Android's back button. The viewer's file button opens the image in its default app on a
-  desktop, on the daemon's machine (**Open in default app**, see [Opening files](#opening-files)); on
+  Esc or Android's back button. The viewer's file button opens the image as a file on a
+  desktop (**Open file**, see [Opening files](#opening-files)); on
   a touch device it reads **Copy path** and copies the file's absolute path instead, since the file
   lives on the daemon's machine. The same holds for every image the viewer opens, from a read card
   or from a reply. On desktop and web, hover a toolbar button to see its name; viewer button names
@@ -1098,8 +1098,14 @@ plugin.
 
 ## Opening files
 
-A file name in a read, write, edit or code block is a link. On desktop it asks the daemon to open
-the path, resolved against the agent's working directory, on the daemon's machine:
+A file name in a reply, or in a read, write, edit or code block, is a link. On desktop a file opens
+in a Paseo tab, at the line it names (`view.tsx:12`), and a folder in the workspace opens in the
+Files panel. A path is resolved against the agent's working directory; one that is not there, such
+as a bare `view.tsx`, is looked up among the files Git lists in that directory. If nothing opens, a
+toast says why.
+
+A folder outside the workspace opens on the daemon's machine instead, and so does every path on a
+Paseo version without the plugin workspace layout API:
 
 - **macOS:** `open` shows a file in its default app and a folder in Finder. An app, a script, an
   installer or any file with an execute bit is only revealed in Finder (`open -R`), so a press
@@ -1107,9 +1113,7 @@ the path, resolved against the agent's working directory, on the daemon's machin
 - **Windows:** Explorer selects the file, or opens the folder.
 - **Other systems:** `xdg-open` opens the file's directory, or the folder itself.
 
-On a touch device the same press copies the absolute path, with a toast, since a phone cannot reach
-the daemon machine's screen. Paseo's own file panel is out of reach for now; see
-[What a plugin cannot do](#what-a-plugin-cannot-do).
+On a touch device the same press copies the absolute path, with a toast.
 
 Better Paseo never reads a path that names a network share or a Windows device. `\\host\share`,
 `//host/share`, `\??\`, `\\?\` and `\\.\` are refused before the daemon touches the filesystem, for
@@ -1130,7 +1134,6 @@ for. Upstream states are as of the same date.
 
 | Cannot | Instead | Waiting on |
 | --- | --- | --- |
-| Open a pressed file in Paseo's file panel. Plugins get no navigation to a file; 0.13 lets a plugin add a file viewer, but still not open a file. | Desktop opens it in its default app or reveals it in Finder or Explorer; touch copies the path ([Opening files](#opening-files)). | [getpaseo/paseo#7318](https://github.com/getpaseo/paseo/pull/7318), open |
 | Show the images pasted into a prompt. Paseo strips them from the item a plugin receives. | **Enhanced prompt bubble** is off by default, so Paseo keeps the prompt and its images; when on, a prompt with an attachment the plugin cannot draw stays with Paseo. | [#6736](https://github.com/getpaseo/paseo/pull/6736), open draft |
 | Offer Paseo's rewind menu on the plugin's prompt bubble, or its Fork action on the plugin's reply footer. A plugin replaces a row whole and cannot borrow the host's menus. | Turn **Enhanced prompt bubble** off for rewind, **Plugin markdown for replies** off for Fork. | [#6677](https://github.com/getpaseo/paseo/pull/6677) (rewind), [#7462](https://github.com/getpaseo/paseo/pull/7462) (fork), open |
 | Let Paseo's Ctrl/Cmd+F reveal a row the plugin drew. | The plugin's own find bar, over loaded messages ([Finding text](#finding-text)). | nothing filed |

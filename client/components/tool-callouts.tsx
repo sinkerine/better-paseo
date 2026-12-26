@@ -287,8 +287,8 @@ export function ToolCallout({
   const drawsImage =
     (data.tool === "read" || data.tool === "write") && imageFile !== undefined && isImagePath(data.filePath);
 
-  // A path in the body reveals the file on a pointer device; on touch it
-  // copies, because `file.reveal` would open a window on the daemon's machine.
+  // A path in the body opens the file on a pointer device; on touch it copies,
+  // because an older host would open it on the daemon's machine.
   const filePath = data.filePath;
   const reveal = onRevealPath ?? pathContext.reveal;
   const revealFile = useMemo(() => {

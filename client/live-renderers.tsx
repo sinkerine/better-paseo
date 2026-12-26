@@ -1,6 +1,6 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, StyleSheet, View, type LayoutChangeEvent, type ViewStyle } from "react-native";
-import { useAgent, usePaseo, useRpc } from "@getpaseo/plugin/client";
+import { useAgent, usePaseo } from "@getpaseo/plugin/client";
 import { useRevealedText } from "./ui/use-revealed-text";
 import { ChatComposerContext, type ComposerTimelineItemProps as PluginTimelineItemProps } from "./ui/chat-composer";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -44,11 +44,11 @@ import { useHostStacksRows } from "./host-row-gap";
 import { BlockPlacementContext, type BlockKind } from "./details/contracts";
 import { DetailsHostSlot } from "./details/shell/details-host-slot";
 import type { TaskListData, TaskItemData, NoticeCalloutData } from "../shared/contracts";
-import { revealPathRpc } from "../shared/file-rpc";
 import { isImagePath, useImageFile } from "./image-file";
 import { classifyTool } from "./tools/classify";
 import { defaultToolExpanded, toolDisclosureKey } from "./tools/disclosure";
 import { PathContext, usePathContextValue } from "./ui/path-text";
+import { useOpenPath } from "./ui/use-open-path";
 import { probeCard, textItemKey } from "./debug/perf";
 import {
   assistantPropsEqual,
@@ -168,7 +168,7 @@ function LiveToolCallRendererBody(props: PluginTimelineItemProps<LiveToolCallPay
     item.data.callId ?? item.data.name,
     item.data.phase === undefined ? null : item.data.phase === "streaming",
   );
-  const revealPath = useRpc(revealPathRpc);
+  const openPath = useOpenPath(agentId);
   const preferences = useEnhancerPreferences();
   const tokens = useThemeTokens(theme, preferences, layout.platform);
   useSelectionActions(tokens, preferences.selectionActions);
@@ -199,19 +199,8 @@ function LiveToolCallRendererBody(props: PluginTimelineItemProps<LiveToolCallPay
   );
   const groupFailed = group?.some((call) => call.status === "failed") ?? false;
 
-  // The daemon side owns the shell, so revealing a file is one RPC. Paths
-  // arrive absolute (PathText resolves them); a path the daemon cannot stat
-  // answers with an error the press simply ignores.
-  const pathCwdRef = useRef<string | undefined>(undefined);
-  const handleRevealPath = useCallback(
-    (path: string) => {
-      void revealPath({ cwd: pathCwdRef.current ?? "", path }).catch(() => {});
-    },
-    [revealPath],
-  );
   // Roots for relative paths (plan §3.9): workspace, project, agent cwd.
-  const pathContext = usePathContextValue(agentId, handleRevealPath);
-  pathCwdRef.current = pathContext.cwd;
+  const pathContext = usePathContextValue(agentId, openPath);
 
   // The dock has no access to the job manager, so the timeline is its only
   // source: every job snapshot that passes through a card is republished, and
@@ -520,11 +509,7 @@ function AssistantBlockRenderer({ item, theme, layout, agentId, timestamp }: Plu
   const preferences = useEnhancerPreferences();
   const tokens = useThemeTokens(theme, preferences, layout.platform);
   useSelectionActions(tokens, preferences.selectionActions);
-  const revealPath = useRpc(revealPathRpc);
-  const cwd = useAgent(agentId, (agent) => agent.cwd);
-  const onRevealPath = useCallback((path: string) => {
-    void revealPath({ cwd: cwd ?? "", path }).catch(() => {});
-  }, [cwd, revealPath]);
+  const openPath = useOpenPath(agentId);
   const probe = probeCard("assistant", textItemKey("assistant", item.data.text), false);
   const hostSlotKey = useRef(`assistant:${agentId}:${timestamp.getTime()}:${item.data.blockIndex ?? "block"}`).current;
   return <View {...surfaceProps(itemRootFont(preferences.uiFont), pluginRoot)} {...probe.viewProps}
@@ -532,7 +517,7 @@ function AssistantBlockRenderer({ item, theme, layout, agentId, timestamp }: Plu
     {probe.node}
     <PreferenceSyncSlot />
     <MarkdownView text={item.data.text} tokens={tokens} variant={preferences.markdownVariant}
-      compact={layout.compact} firstBlock={item.data.blockIndex === 0} onRevealPath={onRevealPath}
+      compact={layout.compact} firstBlock={item.data.blockIndex === 0} onRevealPath={openPath}
       listContinuation={item.data.listContinuation}
       probeId={`assistant:${timestamp.getTime()}:${item.data.blockIndex}`} />
     <DetailsHostSlot agentId={agentId} itemKey={hostSlotKey} tokens={tokens} compact={layout.compact} />
@@ -589,16 +574,7 @@ function LiveAssistantMessageRenderer({
   const pacedText = useRevealedText(reveal ? item.data.text : "", reveal && streaming ? "streaming" : "complete");
   const revealed = reveal ? pacedText : item.data.text;
 
-  // A path in the prose reveals like a path in a tool card: one daemon RPC,
-  // relative to the agent's directory.
-  const revealPath = useRpc(revealPathRpc);
-  const cwd = useAgent(agentId, (agent) => agent.cwd);
-  const handleRevealPath = useCallback(
-    (path: string) => {
-      void revealPath({ cwd: cwd ?? "", path }).catch(() => {});
-    },
-    [cwd, revealPath],
-  );
+  const openPath = useOpenPath(agentId);
 
   return (
     <View
@@ -622,7 +598,7 @@ function LiveAssistantMessageRenderer({
           variant={preferences.markdownVariant}
           compact={layout.compact}
           streaming={streaming}
-          onRevealPath={handleRevealPath}
+          onRevealPath={openPath}
           probeId={`assistant:${timestamp.getTime()}`}
         />
       )}

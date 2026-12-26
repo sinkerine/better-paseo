@@ -30,7 +30,7 @@ interface ImagePreviewProps {
   /** Null while the daemon is still reading the file. */
   file: ImageFile | null;
   tokens: ExtendedThemeTokens;
-  /** Opens the file on the daemon's machine (`file.reveal`). */
+  /** Opens the file (`useOpenPath`). */
   onReveal?: () => void;
   /**
    * In prose, outdent the card the way a tool row is outdented, so its icon

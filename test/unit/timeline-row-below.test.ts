@@ -10,6 +10,7 @@ vi.mock("react-native", () => import("./helpers/rn-mock"));
 vi.mock("@getpaseo/plugin/client/react-native", () => ({
   Icon: () => null,
   useRevealedText: (text: string) => text,
+  useToast: () => ({ show() {}, error() {} }),
 }));
 vi.mock("@getpaseo/plugin/client", () => ({
   useAgent: () => undefined,

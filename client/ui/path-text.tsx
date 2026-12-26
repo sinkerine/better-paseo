@@ -30,7 +30,7 @@ export interface PathContextValue {
   roots: readonly PathRoot[];
   cwd?: string;
   mode: PathDisplayMode;
-  /** `file.reveal` with an absolute path; absent where the renderer has none. */
+  /** Opens an absolute path, line selector included; absent where the renderer has none. */
   reveal?(absolutePath: string): void;
 }
 
@@ -126,12 +126,12 @@ export interface PathTextProps {
  *
  * | | hover device | touch device |
  * |---|---|---|
- * | press | reveal in the file manager | copy the absolute path + toast |
+ * | press | open the file (`useOpenPath`) | copy the absolute path + toast |
  * | long-press | — | copy the absolute path + toast; in a collapsed row, the row's preview |
  * | hover | full path after 400 ms, copy icon | — |
  *
- * Press copies on touch because `file.reveal` runs on the daemon's machine:
- * from a phone it would open a window on the desktop and show nothing here.
+ * Press copies on touch because an older host opens the path on the daemon's
+ * machine: from a phone that would show nothing here.
  */
 export function PathText({
   path,
@@ -200,7 +200,7 @@ export function PathText({
   const copyAbsolute = () => void copy(formatted.absolutePath, { feedback: "toast", label: "Copy path" });
   const onPress = () => {
     if (touchFirst || !reveal) copyAbsolute();
-    else reveal(formatted.absolutePath);
+    else reveal(formatted.absolutePath + formatted.suffix);
   };
 
   const shownParts = verbatim

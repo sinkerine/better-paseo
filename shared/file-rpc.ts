@@ -6,9 +6,9 @@ import { z } from "zod";
  * and a folder in Finder, while anything that would launch (an app, a script,
  * an executable) is only revealed; other platforms show it in the file manager.
  *
- * The client cannot reach the operating system, and Paseo exposes no file
- * navigation to plugins, so the daemon side does the work: it resolves the
- * path against the agent's working directory and asks the platform shell
+ * The chat uses it where Paseo cannot show the path itself
+ * (`client/ui/use-open-path.ts`). The daemon side resolves the path against
+ * the agent's working directory and asks the platform shell
  * (`server/open-path.ts`). The name stays `file.reveal` for older clients.
  */
 export const revealPathRpc = defineRpc({
@@ -20,6 +20,22 @@ export const revealPathRpc = defineRpc({
   }),
   output: z.object({
     revealed: z.string().nullable(),
+    error: z.string().nullable(),
+  }),
+});
+
+/** Resolves a path written in a reply, with its line selector, to what is on the daemon's disk. */
+export const locatePathRpc = defineRpc({
+  name: "file.locate",
+  input: z.object({
+    cwd: z.string(),
+    path: z.string(),
+  }),
+  output: z.object({
+    path: z.string().nullable(),
+    directory: z.boolean(),
+    lineStart: z.number().optional(),
+    lineEnd: z.number().optional(),
     error: z.string().nullable(),
   }),
 });

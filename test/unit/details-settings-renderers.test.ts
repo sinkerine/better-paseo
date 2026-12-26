@@ -9,8 +9,13 @@ import "./helpers/quiet-renderer";
 vi.mock("react-native", () => import("./helpers/rn-mock"));
 vi.mock("@getpaseo/plugin/client", () => ({
   useAgent: () => undefined,
+  useWorkspace: () => undefined,
   usePaseo: () => ({ agents: { ref: () => ({ refresh: async () => null }) } }),
   useRpc: () => async () => null,
+}));
+vi.mock("@getpaseo/plugin/client/react-native", () => ({
+  Icon: () => null,
+  useToast: () => ({ show() {}, error() {} }),
 }));
 vi.mock("../../client/ui/chat-composer", async () => {
   const ReactModule = await import("react");

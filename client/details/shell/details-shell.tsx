@@ -19,7 +19,6 @@
  */
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Animated, Modal, Platform, StyleSheet, View, useWindowDimensions, type ViewStyle } from "react-native";
-import { useRpc } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/react-native";
 import type { ExtendedThemeTokens } from "../../components/theme-tokens";
 import { DetailsShellContext, type BlockEntry, type Detent, type DetailsForm, type DetailsShellValue, type DetailsZoom } from "../contracts";
@@ -29,6 +28,7 @@ import { DETAILS_BREAKPOINTS, floatingWidth } from "../layout-model";
 import { SWIPE_DISTANCE_RATIO, swipeDecision } from "../gesture-model";
 import { HoverPreviewContext, PreviewActionsContext, PreviewChromeContext, usePanelWrap, type PreviewActions } from "../../ui/hover-preview";
 import { PathContext, usePathContextValue } from "../../ui/path-text";
+import { useOpenPath } from "../../ui/use-open-path";
 import { TimelineProseContext } from "../../components/markdown/markdown-view";
 import { TextZoomContext } from "../../ui/text-zoom";
 import { getEnhancerPreferences, updateEnhancerPreferences, useEnhancerPreferences } from "../../preferences";
@@ -37,7 +37,6 @@ import { useInputCapabilities } from "../../ui/use-input-capabilities";
 import { useReducedMotion } from "../../ui/use-reduced-motion";
 import { holdHostGestures } from "../../ui/hold-host-gestures";
 import { useListScrollLock } from "../../ui/scroll-anchor";
-import { revealPathRpc } from "../../../shared/file-rpc";
 import { DETAILS_MOTION, animate } from "./motion";
 import { OVERDRAG, panelResponder, type DragTarget } from "./gestures";
 import { useSafeInsets } from "./safe-area";
@@ -120,13 +119,7 @@ function OpenShell({ agentId, tokens, entry, openId, detent, fullscreen, storeFo
   const layout = useDetailsLayout(pointer, host);
   const [insets, insetProbe] = useSafeInsets();
   const lockList = useListScrollLock();
-  const revealPath = useRpc(revealPathRpc);
-  const cwd = useRef<string | undefined>(undefined);
-  const reveal = useCallback((path: string) => {
-    void revealPath({ cwd: cwd.current ?? "", path }).catch(() => {});
-  }, [revealPath]);
-  const paths = usePathContextValue(agentId, reveal);
-  cwd.current = paths.cwd;
+  const paths = usePathContextValue(agentId, useOpenPath(agentId));
 
   // A handover takes the panel over as the last holder left it: no entrance, the same scroll and wrap.
   const [quiet] = useState(() => takesOver(agentId, entry.id));

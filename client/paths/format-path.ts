@@ -109,6 +109,12 @@ function relativeTo(path: string, root: string, ignoreCase: boolean): string | n
   return a.startsWith(prefix) ? path.slice(prefix.length) : null;
 }
 
+/** `path` relative to `root`, "" when they are equal, null when outside. Takes no selector. */
+export function pathWithin(path: string, root: string): string | null {
+  const absolute = normalizePath(path);
+  return relativeTo(absolute, normalizePath(root), isWindowsPath(absolute));
+}
+
 export function formatPath(raw: string, ctx: FormatPathContext): FormattedPath {
   const { path, suffix } = splitSelector(raw);
   const unmatched = (absolutePath: string, displayPath: string): FormattedPath => ({

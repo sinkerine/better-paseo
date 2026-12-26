@@ -41,8 +41,8 @@ interface ImageViewerProps {
   /** The file's absolute path: what a touch-first device copies. */
   path?: string;
   /**
-   * Opens the file on the daemon's machine (`file.reveal`). Used on a hover
-   * device only: from a phone it would open a window on the desktop.
+   * Opens the file (`useOpenPath`) and closes the viewer, which would cover
+   * the tab. Used on a hover device only; touch copies the path.
    */
   onReveal?: () => void;
 }
@@ -386,7 +386,7 @@ function ViewerBody({ onClose, uri, width, height, label, tokens, path, onReveal
       onPress: () => void copy(path, { feedback: "icon", label: "Copy path" }),
     });
   } else if (!touchFirst && onReveal) {
-    actions.push({ key: "file", icon: "ExternalLink", label: "Open in default app", onPress: onReveal });
+    actions.push({ key: "file", icon: "ExternalLink", label: "Open file", onPress: () => { onClose(); onReveal(); } });
   }
   actions.push({ icon: "X", label: "Close the image", onPress: onClose });
 

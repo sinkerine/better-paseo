@@ -8,7 +8,7 @@ import { createUpdateCheck, startAutomaticUpdateCheck } from "./server/update-ch
 import { pluginDataDir } from "./server/plugin-data";
 import { openSystemTerminal } from "./server/open-terminal";
 import { PREFERENCES_SETTINGS } from "./shared/preferences-settings";
-import { revealPathRpc } from "./shared/file-rpc";
+import { locatePathRpc, revealPathRpc } from "./shared/file-rpc";
 import { embeddedFontsRpc } from "./shared/font-rpc";
 import { type HighlightLine, type HighlightToken, highlightRpc } from "./shared/highlight-rpc";
 import { imageRpc } from "./shared/image-rpc";
@@ -21,6 +21,7 @@ import { writePerfDump } from "./server/perf-dump";
 import { registerTasksServer } from "./server/tasks/register";
 import { registerTurnUsageServer } from "./server/turn-usage";
 import { shellOpenCommand, type PathEntry } from "./server/open-path";
+import { locatePath, selectedLines } from "./server/locate-path";
 
 /**
  * Image types worth inlining, and the mime each one needs in its data URI.
@@ -481,6 +482,14 @@ export default function contribute(server: PluginServerContext) {
   registerTasksServer(server);
   // Each turn's token usage, kept on disk for the turn details.
   registerTurnUsageServer(server);
+
+  server.handle(locatePathRpc, async (input) => {
+    const resolved = await resolveSelector(input.path, input.cwd);
+    if ("error" in resolved) return { path: null, directory: false, error: resolved.error };
+    const located = await locatePath(input.cwd, resolved.path);
+    if (!located) return { path: null, directory: false, error: `File not found: ${resolved.path}` };
+    return { ...located, ...selectedLines(input.path.trim().slice(resolved.path.length)), error: null };
+  });
 
   server.handle(revealPathRpc, async (input) => {
     const resolved = await resolveSelector(input.path, input.cwd);

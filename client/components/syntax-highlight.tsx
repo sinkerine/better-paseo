@@ -25,7 +25,7 @@ interface SyntaxHighlightProps {
   showLineNumbers?: boolean;
   filename?: string;
   compact?: boolean;
-  /** Opens the file on the daemon's machine (`file.reveal`). Omitted: plain label. */
+  /** Opens the file (`useOpenPath`). Omitted: plain label. */
   onRevealFile?: () => void;
   /**
    * Drawn in the header in place of the filename label, e.g. a `PathText` that
