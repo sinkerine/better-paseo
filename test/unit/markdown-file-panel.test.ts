@@ -6,6 +6,7 @@ import "./helpers/quiet-renderer";
 import { registerMarkdownFilePanel } from "../../client/details/markdown-file-panel";
 import { MarkdownView } from "../../client/components/markdown/markdown-view";
 import { useImageFile } from "../../client/image-file";
+import { ImagePreview } from "../../client/components/image-preview";
 vi.mock("../../client/image-file", async (original) => ({ ...await original<typeof import("../../client/image-file")>(), useImageFile: vi.fn(() => null) }));
 vi.mock("../../client/ui/use-input-capabilities", () => ({ useInputCapabilities: () => ({ hover: platform.__rnMockOS === "web", touch: platform.__rnMockOS !== "web", compact: false, native: platform.__rnMockOS !== "web" }) }));
 
@@ -47,7 +48,7 @@ it.each(["web", "ios", "android"])("renders workspace documents on %s", async (o
   expect(registerMarkdownFilePanel({ addFilePanel })).toBe(cleanup);
   const panel = addFilePanel.mock.calls[0]![0];
   expect(panel).toMatchObject({ id: "markdown-preview", title: "Markdown", files: { extensions: ["md", "markdown", "mdx", "mdown", "mkd"] } });
-  const text = "# Guide\n\n[Next](./next.md) [Section](./other.md#ws-通知)\n\n![Logo](./logo.png)\n\n|a|b|\n|---|---|\n|1|2|\n\n```js\nlet x = 1;\n```";
+  const text = "# Guide\n\n[Next](./next.md) [Section](./other.md#ws-通知)\n\n![Logo](./logo.png)\n\n![Figure](../results/figure.png)\n\n|a|b|\n|---|---|\n|1|2|\n\n```js\nlet x = 1;\n```";
   read.mockReturnValue({ status: "ready", text });
   let notify!: () => void;
   const file = { path: "/repo/docs/start.md", size: 5 * 1024 * 1024 + 1, watch(fn: () => void) { notify = fn; return vi.fn(); } };
@@ -60,6 +61,9 @@ it.each(["web", "ios", "android"])("renders workspace documents on %s", async (o
   expect(renderer.root.findByType(MarkdownView).props.variant).toBe("document");
   expect(renderer.root.findByProps({ testID: "markdown-location" })).toBeTruthy();
   expect(useImageFile).toHaveBeenCalledWith("./logo.png", "/repo/docs");
+  const figure = renderer.root.findAllByType(ImagePreview).find((image) => image.props.path === "../results/figure.png")!;
+  act(() => figure.props.onReveal());
+  expect(open).toHaveBeenLastCalledWith({ panelId: "paseo/file", params: { path: "/repo/results/figure.png" } });
   if (os === "web") {
     const link = renderer.root.findByProps({ accessibilityLabel: "/repo/docs/next.md" });
     act(() => link.props.onPress());

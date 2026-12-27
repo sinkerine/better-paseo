@@ -16,6 +16,7 @@ import { toolbarLabel } from "../../../i18n/toolbar-strings";
 import { FLOAT, FLOAT_EASE, floatHover, floatPressed, floatShadow } from "../../../ui/tokens/float";
 import { edgeTone, floatEdge } from "../../../ui/edge";
 import type { RenderContext } from "./context";
+import { resolveLocalLink } from "./local-path";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { CapsuleCells } from "../../../ui/capsule-cells";
 import { useCopy } from "../../../ui/use-copy";
@@ -55,7 +56,7 @@ export function LocalImage({ path, context }: { path: string; context: ImageCont
             zh={resolveLanguage(language) === "zh"} tokens={context.tokens} />
         ) : context.imagePaths === undefined ? (
           <ImagePreview bleed path={path} file={file} tokens={context.tokens}
-            onReveal={reveal ? () => reveal(path) : undefined} />
+            onReveal={reveal ? () => reveal(resolveLocalLink(path, paths.cwd)) : undefined} />
         ) : (
           <TimelineImage path={path} file={file} gallery={context.imagePaths} context={context} />
         )}
@@ -222,7 +223,7 @@ function TimelineImage({ path, file, gallery, context }: {
         <ImageViewer open onClose={() => setSelection(null)} uri={activeUri ?? ""}
           width={activeFile?.width ?? null} height={activeFile?.height ?? null} label={activePath} tokens={tokens}
           path={formatPath(activePath, paths).absolutePath}
-          onReveal={onRevealPath ? () => onRevealPath(activePath) : undefined}
+          onReveal={onRevealPath ? () => onRevealPath(resolveLocalLink(activePath, paths.cwd)) : undefined}
           message={activeFile?.dataUri ? undefined : activeFile ? activeFile.error ?? "The image could not be read." : "Reading the file…"}
           navigation={selection.paths.length > 1 ? {
             previous: selection.index > 0 ? () => move(-1) : undefined,
