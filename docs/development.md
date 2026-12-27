@@ -186,6 +186,9 @@ gets the destination mark; BTW and preview roots must never be destinations.
 
 An explicit source resolves only matching destinations in its own document and
 accepts visible writable composer fields, including an unfocused main composer.
+A field is the rich-text composer (`data-prompt-editor`, Paseo 0.22 and later) or
+the text field older hosts mark with `data-composer-input`. The rich-text composer
+only takes edits through its engine, so text goes in as a synthetic paste.
 Invalid keys and unavailable destinations refuse the edit without an ancestor or
 other-document fallback. Unmarked hosts keep the legacy ancestor search. The
 selection bar copies raw text on refusal and reports clipboard completion or

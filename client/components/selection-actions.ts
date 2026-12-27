@@ -6,6 +6,7 @@ import type { TextProps, ViewProps } from "react-native";
 import { copyText } from "@getpaseo/plugin/client/ui";
 import { radiusV2 } from "./theme-tokens";
 import type { ExtendedThemeTokens } from "./theme-tokens";
+import { PROMPT_EDITOR_SELECTOR, insertIntoPromptEditor } from "./prompt-editor-field";
 import { FLOAT, FLOAT_EASE, floatHover, floatPressed, floatShadow, PREVIEW_HEADER, PREVIEW_ICON_STROKE } from "../ui/tokens/float";
 import { previewPanelCss, previewPanelVars, watchPreviewScroll } from "../ui/preview-panel-dom";
 import { UI_SCALE } from "../ui/tokens/typography";
@@ -90,8 +91,8 @@ const BLOCK_SELECTOR = "[data-bcblock]";
 /** The bar's host, for layers that must treat a press on it as their own. */
 export const SELECTION_BAR_SELECTOR = "[data-bcselectionbar]";
 const CODE_SELECTOR = "[data-bccode]";
-/** The host composer input carries `dataSet={{ composerInput: "" }}`. */
-const COMPOSER_SELECTOR = "[data-composer-input]";
+/** The host's rich-text composer, or the marked text field of hosts before 0.22. */
+const COMPOSER_SELECTOR = `${PROMPT_EDITOR_SELECTOR}, [data-composer-input]`;
 /** A translatable surface carries its conversation (`selectionScopeDataSet`). */
 const SCOPE_SELECTOR = `[data-${SELECTION_SCOPE_ATTRIBUTES.agent}]`;
 /** The widest the translation panel grows, and its body's tallest. */
@@ -290,31 +291,38 @@ function readSelection(): Snapshot | null {
   return { text, isCode, canAddToChat, rects, element, surface, endSurface, scope: crossScope ?? scopeOf(surface), blocks };
 }
 
-type Field = HTMLTextAreaElement | HTMLInputElement;
+type TextField = HTMLTextAreaElement | HTMLInputElement;
 
-function fieldOf(marked: Element): Field | null {
-  const view = marked.ownerDocument?.defaultView;
-  if (marked instanceof (view?.HTMLTextAreaElement ?? HTMLTextAreaElement)
-    || marked instanceof (view?.HTMLInputElement ?? HTMLInputElement)) return marked as Field;
-  return marked.querySelector("textarea, input");
+function isTextField(element: Element): element is TextField {
+  const view = element.ownerDocument?.defaultView;
+  return element instanceof (view?.HTMLTextAreaElement ?? HTMLTextAreaElement)
+    || element instanceof (view?.HTMLInputElement ?? HTMLInputElement);
 }
 
-const composerPort: ComposerResolutionPort<Element, Field> = {
+function fieldOf(marked: Element): HTMLElement | null {
+  if (isTextField(marked) || marked.matches(PROMPT_EDITOR_SELECTOR)) return marked as HTMLElement;
+  return marked.querySelector<TextField>("textarea, input");
+}
+
+const composerPort: ComposerResolutionPort<Element, HTMLElement> = {
   parent: (node) => node.parentElement,
   owner: (node) => node.getAttribute?.(CHAT_COMPOSER_OWNER_ATTRIBUTE) ?? null,
   destinations: (source) => source.ownerDocument.querySelectorAll(`[${CHAT_COMPOSER_ROOT_ATTRIBUTE}]`),
   destinationOwner: (root) => root.getAttribute(CHAT_COMPOSER_ROOT_ATTRIBUTE),
   fields: (root) => Array.from(root.querySelectorAll(COMPOSER_SELECTOR), fieldOf)
-    .filter((field): field is Field => field !== null),
+    .filter((field): field is HTMLElement => field !== null),
   available(field) {
-    if (field.readOnly || field.disabled || field.matches?.(":disabled") || field.getClientRects().length === 0) return false;
+    const writable = isTextField(field)
+      ? !field.readOnly && !field.disabled && !field.matches?.(":disabled")
+      : field.isContentEditable;
+    if (!writable || field.getClientRects().length === 0) return false;
     const visibility = field.ownerDocument?.defaultView?.getComputedStyle(field).visibility;
     return visibility !== "hidden" && visibility !== "collapse";
   },
 };
 
 /** Explicit owners route only to their own document's main composer; older hosts search ancestors. */
-export function nearestComposer(from: Element | null): Field | null {
+export function nearestComposer(from: Element | null): HTMLElement | null {
   return resolveComposer(from, composerPort);
 }
 
@@ -322,7 +330,8 @@ export function nearestComposer(from: Element | null): Field | null {
  * Writes the snippet into the composer at the caret and reports whether it
  * landed.
  *
- * `insertText` is the first choice because it goes through the browser's own
+ * The rich-text composer takes it as a paste (`insertIntoPromptEditor`). For
+ * the text field of older hosts, `insertText` is the first choice because it goes through the browser's own
  * editing path: the composer is an uncontrolled input that publishes its value
  * through React's change handler, and a real edit is what that handler listens
  * for. Assigning `.value` moves the pixels only, so the draft the host would
@@ -333,15 +342,20 @@ export function insertIntoComposer(snippet: string, from: Element | null, separa
   const input = nearestComposer(from);
   if (!input) return false;
 
+  // Keep the entry point’s leading spacing: a blank line, none, or a line
+  // break to start a Markdown table.
+  const insertAfter = (head: string) => {
+    const lead = separate === "line" ? (head.length === 0 || head.endsWith("\n") ? "" : "\n")
+      : !separate || head.length === 0 || head.endsWith("\n\n") ? "" : head.endsWith("\n") ? "\n" : "\n\n";
+    return lead + composerQuoteText(snippet);
+  };
+  if (!isTextField(input)) return insertIntoPromptEditor(input, insertAfter);
+
   const before = input.value;
   const start = input.selectionStart ?? before.length;
   const end = input.selectionEnd ?? start;
   const head = before.slice(0, start);
-  // Keep the entry point’s leading spacing: a blank line, none, or a line
-  // break to start a Markdown table.
-  const lead = separate === "line" ? (head.length === 0 || head.endsWith("\n") ? "" : "\n")
-    : !separate || head.length === 0 || head.endsWith("\n\n") ? "" : head.endsWith("\n") ? "\n" : "\n\n";
-  const insert = lead + composerQuoteText(snippet);
+  const insert = insertAfter(head);
   const next = head + insert + before.slice(end);
   const caret = head.length + insert.length;
 
